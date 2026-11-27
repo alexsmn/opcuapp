@@ -381,7 +381,13 @@ NodeId ClientSession::GetUserId() const {
 }
 
 std::string ClientSession::GetHostName() const {
-  return {};
+  // "host:port" of the endpoint the last connect named, as the gRPC backend's
+  // SessionProxy answers with the host it signed in to: the client's status
+  // bar, About dialog and connection events show it. Empty before a connect.
+  const auto parsed = ParseEndpointUrl(endpoint_url_);
+  if (!parsed.valid)
+    return {};
+  return parsed.host + ":" + std::to_string(parsed.port);
 }
 
 boost::signals2::scoped_connection ClientSession::SubscribeSessionStateChanged(

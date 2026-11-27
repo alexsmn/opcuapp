@@ -371,6 +371,8 @@ TEST_F(ClientSessionTest, SessionServiceConnectsClientSession) {
   EXPECT_TRUE(state_changed);
   EXPECT_TRUE(coroutine_session.IsConnected());
   EXPECT_TRUE(session->IsConnected());
+  // What the client's status bar names the server by.
+  EXPECT_EQ(coroutine_session.GetHostName(), "localhost:4840");
 
   const auto requests = DecodeServiceRequests(state->writes);
   EXPECT_NE(
