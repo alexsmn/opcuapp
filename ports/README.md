@@ -1,7 +1,8 @@
 # vcpkg overlay ports
 
 Status: Living reference
-Last verified against code: 2026-11-21 (pcre2 overlay added; vcpkg bumped to
+Last verified against code: 2026-11-27 (open62541: the root asks for
+`openssl`; the Designer's manifest names open62541 too); 2026-11-21 (pcre2 overlay added; vcpkg bumped to
 93ad765c7b: qtbase and open62541 re-cut, boost-locale dropped);
 2026-11-15 (open62541 overlay added);
 2026-11-07 (vcpkg bumped to a2f9862da6: qtbase
@@ -176,12 +177,24 @@ Copied verbatim from vcpkg `93ad765c7b` (open62541 1.4.22), plus one feature,
 2026-11-15 (backlog 1055), with the user's approval, as a dependency decision.
 
 **Only the superproject root asks for the feature**, for the
-`foreign_server_e2e_tests` fixture (`test/e2e/foreign_server/`). It is the only
-manifest in the tree that names open62541 at all, so no product build uses this
-port. It still travels in every export, because every code product claims
-`ports/` whole. That is harmless — an overlay for a package a product does not
-depend on is never read — but it does mean the published client, core and
-common repositories carry it.
+`foreign_server_e2e_tests` fixture (`test/e2e/foreign_server/`). Two manifests
+name open62541: the root's, and `designer/vcpkg.json` since 2026-11-23 (the
+Designer's own OPC UA client, `openssl` and `subscriptions`). Both resolve
+through this overlay, so the Designer builds it too, without
+`alarms-conditions`. It still travels in every export, because every code
+product claims `ports/` whole. That is harmless — an overlay for a package a
+product does not depend on is never read — but it does mean the published
+client, core and common repositories carry it.
+
+**The root also asks for `openssl`** (2026-11-27), the upstream port's own
+feature, which passes `-DUA_ENABLE_ENCRYPTION=OPENSSL`
+([portfile.cmake at `93ad765c7b`](https://raw.githubusercontent.com/microsoft/vcpkg/93ad765c7b66ab9ce97469ec23a90b15c3a14ee5/ports/open62541/portfile.cmake),
+verified 2026-11-27). The fixture's `--encrypted` mode needs it for its
+Basic256Sha256 endpoint and to generate its certificate
+(`UA_CreateCertificate`). Nothing in the overlay changed for it. Adding it
+changed the root's open62541 package ABI, so **only a root build tree**
+re-installs open62541 at its next configure; the Designer already asked for
+`openssl` and is not affected.
 
 **What it enables.** open62541's Alarms & Conditions
 (`UA_ENABLE_SUBSCRIPTIONS_ALARMS_CONDITIONS`), which the fixture needs to serve
