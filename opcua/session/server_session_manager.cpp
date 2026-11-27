@@ -470,8 +470,9 @@ Awaitable<ActivateSessionResponse> ServerSessionManager::ActivateSession(
       // detached leftovers always, and the attached one too when the client
       // passed deleteExisting. The session being activated is not yet
       // authenticated, so it never matches.
-      [[maybe_unused]] const auto removed =
-          RemoveSessionsByUser(auth_result->user_id);
+      [[maybe_unused]] const auto removed = RemoveSessionsByUser(
+          auth_result->user_id,
+          "OPC UA session removed for single-session user");
     }
   }
 
@@ -683,15 +684,22 @@ ServerSessionManager::FindSessionState(
   return it != sessions_.end() ? &it->second : nullptr;
 }
 
-std::size_t ServerSessionManager::RemoveSessionsByUser(const NodeId& user_id) {
+std::size_t ServerSessionManager::CloseUserSessions(const NodeId& user_id) {
+  return RemoveSessionsByUser(user_id,
+                              "OPC UA session closed: its user lost access");
+}
+
+std::size_t ServerSessionManager::RemoveSessionsByUser(
+    const NodeId& user_id,
+    std::string_view reason) {
   // Collect first, notify after — see PruneExpiredSessions.
   std::vector<NodeId> removed;
-  std::erase_if(sessions_, [&user_id, &removed](const auto& entry) {
+  std::erase_if(sessions_, [&user_id, &removed, reason](const auto& entry) {
     if (!entry.second.authentication_result.has_value() ||
         entry.second.authentication_result->user_id != user_id) {
       return false;
     }
-    LOG_INFO(logger_) << "OPC UA session removed for single-session user"
+    LOG_INFO(logger_) << reason
                       << LOG_TAG("SessionId",
                                  entry.second.session_id.ToString())
                       << LOG_TAG("AuthenticationToken",

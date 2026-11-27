@@ -196,6 +196,43 @@ TEST_F(ServerSessionManagerTest, ActivatesDetachesResumesAndClosesSession) {
   EXPECT_FALSE(manager.FindSession(created.authentication_token).has_value());
 }
 
+// CloseUserSessions ends every session of the user, attached or detached, so
+// an account deleted, disabled or demoted on the server does not keep a
+// session it activated before (superproject backlog 1168).
+TEST_F(ServerSessionManagerTest, CloseUserSessionsEndsEverySessionOfTheUser) {
+  auto manager = MakeManager();
+  std::vector<opcua::NodeId> removed;
+  manager.SetSessionRemovedCallback(
+      [&removed](const opcua::NodeId& token) { removed.push_back(token); });
+
+  std::vector<opcua::NodeId> tokens;
+  for (int i = 0; i < 2; ++i) {
+    const auto created =
+        opcua::WaitAwaitable(executor_, manager.CreateSession({}));
+    const auto activated = opcua::WaitAwaitable(
+        executor_, manager.ActivateSession({
+                       .session_id = created.session_id,
+                       .authentication_token = created.authentication_token,
+                       .user_name = opcua::LocalizedText{u"operator"},
+                       .password = opcua::LocalizedText{u"secret"},
+                   }));
+    ASSERT_EQ(activated.status.code(), opcua::StatusCode::Good);
+    tokens.push_back(created.authentication_token);
+  }
+  manager.DetachSession(tokens[1]);
+
+  EXPECT_EQ(manager.CloseUserSessions(opcua::NodeId{43, 4}), 0u);
+  EXPECT_TRUE(manager.FindSession(tokens[0]).has_value());
+  EXPECT_TRUE(removed.empty());
+
+  EXPECT_EQ(manager.CloseUserSessions(opcua::NodeId{42, 4}), 2u);
+  EXPECT_FALSE(manager.FindSession(tokens[0]).has_value());
+  EXPECT_FALSE(manager.FindSession(tokens[1]).has_value());
+  EXPECT_EQ(removed.size(), 2u);
+
+  manager.SetSessionRemovedCallback(nullptr);
+}
+
 // localeIds: OPC UA Part 4 §5.7.3.2 makes the parameter sticky for the life of
 // the Session — "This parameter only needs to be specified during the first
 // call to ActivateSession […] If it is null or empty the Server shall keep

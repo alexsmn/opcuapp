@@ -14,6 +14,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -282,6 +283,16 @@ class ServerSessionManager : private ServerSessionManagerContext {
   [[nodiscard]] std::optional<ServerSessionLookupResult> FindSession(
       const NodeId& authentication_token) const;
 
+  // Drops every session authenticated as `user_id`, attached or not, and
+  // returns how many went. For the owner of the user accounts to call when
+  // one loses access (deleted, disabled, demoted): the identity was checked
+  // once, at ActivateSession, so nothing else ends a revoked user's session
+  // before it times out. Each removal reaches on_session_removed, and the
+  // next request on its authenticationToken fails Bad_SessionIdInvalid
+  // (OPC UA Part 4 §7.38.2 Common StatusCodes,
+  // https://reference.opcfoundation.org/Core/Part4/v105/docs/7.38.2).
+  std::size_t CloseUserSessions(const NodeId& user_id);
+
  private:
   struct SessionState {
     NodeId session_id;
@@ -326,10 +337,12 @@ class ServerSessionManager : private ServerSessionManagerContext {
       const NodeId& authentication_token);
   [[nodiscard]] const SessionState* FindSessionState(
       const NodeId& authentication_token) const;
-  // Drops every session authenticated as `user_id`, returning how many went.
-  // Used by the single-session gate, which evicts what it found rather than
-  // leaving a second session for the same user behind.
-  std::size_t RemoveSessionsByUser(const NodeId& user_id);
+  // Drops every session authenticated as `user_id`, returning how many went;
+  // `reason` is logged with each. Used by the single-session gate, which
+  // evicts what it found rather than leaving a second session for the same
+  // user behind, and by CloseUserSessions.
+  std::size_t RemoveSessionsByUser(const NodeId& user_id,
+                                   std::string_view reason);
   // Whether `user_id` has a session a connection is still serving. A detached
   // session — one whose transport is gone — deliberately does not count; see
   // the single-session gate in ActivateSession.
