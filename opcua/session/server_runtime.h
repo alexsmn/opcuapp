@@ -116,18 +116,29 @@ class ServerRuntime {
   // A Publish request parked by Handle(). `evicted` is set when a newer
   // request pushed this one past SubscriptionLimits::
   // max_publish_requests_per_session; the parked request then answers
-  // Bad_TooManyPublishRequests.
+  // Bad_TooManyPublishRequests. `wake` is the wait it is parked on, if any,
+  // so ReleasePublish() can wake the request that becomes the oldest.
   struct PendingPublish {
     const ConnectionState* connection = nullptr;
     bool evicted = false;
+    std::shared_ptr<base::AsyncCompletion> wake;
   };
   // Queues a Publish for `authentication_token`, evicting the oldest queued one
   // when the session is at its limit. The caller must Release() it.
   std::shared_ptr<PendingPublish> AdmitPublish(
       const NodeId& authentication_token,
       const ConnectionState& connection);
+  // Dequeues `pending` and wakes the request that is then the oldest, which
+  // is now the one allowed to take a response.
   void ReleasePublish(const NodeId& authentication_token,
                       const std::shared_ptr<PendingPublish>& pending);
+  // Whether `pending` is the oldest Publish queued for the session: only that
+  // one may take a response (OPC UA Part 4 §5.14.1.4 Functions,
+  // DequeuePublishReq(): "first-in first-out order",
+  // https://reference.opcfoundation.org/Core/Part4/v105/docs/5.14.1.4).
+  [[nodiscard]] bool IsOldestPublish(
+      const NodeId& authentication_token,
+      const std::shared_ptr<PendingPublish>& pending) const;
   // Releases an admitted Publish when the coroutine handling it ends, by
   // whichever co_return. A nested class rather than one local to Handle():
   // GCC denies a local class the enclosing member function's access to
@@ -165,9 +176,12 @@ class ServerRuntime {
   // coroutine at destruction, so the server's shutdown hung
   // (WebSocketServerTest.PublishDoesNotBlockCreateMonitoredItemsOnSameSocket,
   // opcuapp runs 36305338396 through 36328711074).
+  // A parked Publish passes itself as `pending`, which ReleasePublish() can
+  // then wake as soon as it becomes the oldest.
   [[nodiscard]] Awaitable<void> DelayWhileAttached(
       const ConnectionState& connection,
-      Duration delay);
+      Duration delay,
+      std::shared_ptr<PendingPublish> pending = nullptr);
 
   SessionMap sessions_;
   std::unordered_map<SubscriptionId, NodeId> subscription_owners_;

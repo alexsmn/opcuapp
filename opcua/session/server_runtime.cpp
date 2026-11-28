@@ -19,6 +19,13 @@ namespace opcua {
 
 namespace {
 
+// How often a Publish that is not the oldest queued one re-checks whether it
+// has become the oldest. ReleasePublish() wakes it when it does; this is only
+// the backstop, so it is long next to a publishing interval.
+Duration QueuedPublishRecheck() {
+  return Duration::FromSeconds(1);
+}
+
 BoostLogger logger_{LOG_NAME("ServerRuntime")};
 
 template <typename Response>
@@ -379,6 +386,9 @@ std::shared_ptr<ServerRuntime::PendingPublish> ServerRuntime::AdmitPublish(
         connection_waits_.equal_range(oldest->connection);
     for (auto it = first; it != last; ++it)
       it->second->TryComplete();
+    // The next one is the oldest now, and the only one that may answer.
+    if (!queue.empty() && queue.front()->wake)
+      queue.front()->wake->TryComplete();
   }
   auto pending = std::make_shared<PendingPublish>(
       PendingPublish{.connection = &connection});
@@ -392,9 +402,26 @@ void ServerRuntime::ReleasePublish(
   auto it = pending_publishes_.find(authentication_token);
   if (it == pending_publishes_.end())
     return;
+  const bool was_oldest = !it->second.empty() && it->second.front() == pending;
   std::erase(it->second, pending);
-  if (it->second.empty())
+  if (it->second.empty()) {
     pending_publishes_.erase(it);
+    return;
+  }
+  // The next request is the oldest now: wake it to take what is due rather
+  // than leave it until its own wait ends.
+  if (was_oldest) {
+    if (const auto& wake = it->second.front()->wake)
+      wake->TryComplete();
+  }
+}
+
+bool ServerRuntime::IsOldestPublish(
+    const NodeId& authentication_token,
+    const std::shared_ptr<PendingPublish>& pending) const {
+  auto it = pending_publishes_.find(authentication_token);
+  return it != pending_publishes_.end() && !it->second.empty() &&
+         it->second.front() == pending;
 }
 
 void ServerRuntime::RemoveSessionSubscriptions(
@@ -406,12 +433,15 @@ void ServerRuntime::RemoveSessionSubscriptions(
 
 Awaitable<void> ServerRuntime::DelayWhileAttached(
     const ConnectionState& connection,
-    Duration delay) {
+    Duration delay,
+    std::shared_ptr<PendingPublish> pending) {
   if (delay <= Duration{})
     co_return;
 
   auto wake = std::make_shared<base::AsyncCompletion>(executor_);
   connection_waits_.emplace(&connection, wake);
+  if (pending)
+    pending->wake = wake;
   // TryComplete: Detach() may already have completed it.
   auto callback = [wake] { wake->TryComplete(); };
   if (post_delayed_task_) {
@@ -422,6 +452,8 @@ Awaitable<void> ServerRuntime::DelayWhileAttached(
                     std::move(callback));
   }
   co_await wake->Wait();
+  if (pending && pending->wake == wake)
+    pending->wake.reset();
 
   // Detach() erases what it wakes; a timer that fired first leaves the entry.
   const auto [first, last] = connection_waits_.equal_range(&connection);
@@ -568,6 +600,23 @@ Awaitable<ResponseBody> ServerRuntime::Handle(ConnectionState& connection,
               co_return ResponseBody{SessionMissingResponse<PublishResponse>()};
             }
 
+            // Queued Publish requests are used oldest first (OPC UA Part 4
+            // §5.14.1.4 Functions, DequeuePublishReq(): "De-queue a
+            // publishing request in first-in first-out order",
+            // https://reference.opcfoundation.org/Core/Part4/v105/docs/5.14.1.4).
+            // Each parked request waits on a delay of its own, and they used
+            // to poll in whichever order those fired, so a younger one could
+            // take the notification while an older one waited out its
+            // keep-alive -- and a client that reads its oldest outstanding
+            // Publish first then never saw it (backlog 1191). A younger one
+            // stays parked until ReleasePublish() wakes it as the oldest; the
+            // re-check is only a backstop.
+            if (!IsOldestPublish(token, pending)) {
+              co_await DelayWhileAttached(connection, QueuedPublishRecheck(),
+                                          pending);
+              continue;
+            }
+
             // cppcheck-suppress nullPointerRedundantCheck
             auto poll = session->PollPublish();
             if (poll.response.has_value()) {
@@ -579,7 +628,7 @@ Awaitable<ResponseBody> ServerRuntime::Handle(ConnectionState& connection,
                   PublishResponse{.status = StatusCode::Good,
                                   .results = std::move(ack_results)}};
             }
-            co_await DelayWhileAttached(connection, *poll.wait_for);
+            co_await DelayWhileAttached(connection, *poll.wait_for, pending);
           }
         } else if constexpr (std::is_same_v<T, RepublishRequest>) {
           auto* session = FindAttachedSession(connection);

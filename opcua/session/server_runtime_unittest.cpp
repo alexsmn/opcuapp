@@ -342,6 +342,80 @@ TEST_F(ConfiguredRuntimeTest, PublishPastTheQueueLimitEvictsTheOldest) {
   Drain(executor_);
 }
 
+// Queued Publish requests are used oldest first: OPC UA Part 4 §5.14.1.4
+// Functions, DequeuePublishReq() -- "De-queue a publishing request in
+// first-in first-out order",
+// https://reference.opcfoundation.org/Core/Part4/v105/docs/5.14.1.4
+//
+// Each parked Publish waits on a delay of its own, and they used to poll in
+// whatever order those delays fired, so the younger one could take the
+// notification. A client that keeps two Publishes outstanding and reads the
+// oldest first (opcuapp's ClientProtocolSubscription does) then waited on a
+// request answered only at its keep-alive, while the response that carried
+// the data sat buffered behind it: a display through scada-proxy never showed
+// a value that did not change (backlog 1191).
+TEST_F(ConfiguredRuntimeTest, QueuedPublishRequestsAreAnsweredOldestFirst) {
+  std::vector<std::function<void()>> scheduled_tasks;
+
+  ServerRuntime runtime{ServerRuntimeContext{
+      .executor = AnyExecutor{executor_},
+      .session_manager = session_manager_,
+      .callbacks =
+          services_.MakeCallbacks(AnyExecutor{executor_}, backing_states_),
+      .now = [this] { return now_; },
+      .post_delayed_task =
+          [&](Duration, std::function<void()> task) {
+            scheduled_tasks.push_back(std::move(task));
+          },
+  }};
+
+  ConnectionState connection = Activate(runtime);
+  const auto subscription = std::get<CreateSubscriptionResponse>(WaitAwaitable(
+      executor_,
+      runtime.Handle(connection,
+                     RequestBody{CreateSubscriptionRequest{
+                         .parameters = {.publishing_interval_ms = 100,
+                                        .lifetime_count = 60,
+                                        .max_keep_alive_count = 3,
+                                        .publishing_enabled = true}}})));
+  ASSERT_EQ(subscription.status.code(), StatusCode::Good);
+
+  auto older = StartAwaitable<ResponseBody>(
+      executor_, runtime.Handle(connection, RequestBody{PublishRequest{}}));
+  Drain(executor_);
+  ASSERT_EQ(scheduled_tasks.size(), 1u);
+  auto younger = StartAwaitable<ResponseBody>(
+      executor_, runtime.Handle(connection, RequestBody{PublishRequest{}}));
+  Drain(executor_);
+  ASSERT_EQ(scheduled_tasks.size(), 2u);
+  ASSERT_FALSE(older->done);
+  ASSERT_FALSE(younger->done);
+
+  // A response is due, and the YOUNGER request's wait ends first.
+  now_ = now_ + Duration::FromSeconds(1);
+  scheduled_tasks[1]();
+  Drain(executor_);
+  EXPECT_FALSE(younger->done)
+      << "a younger Publish must not be answered while an older one waits";
+  EXPECT_FALSE(older->done);
+
+  // The older one's wait ends: it takes the response.
+  scheduled_tasks[0]();
+  Drain(executor_);
+  ASSERT_TRUE(older->done);
+  const auto* response = std::get_if<PublishResponse>(&*older->value);
+  ASSERT_NE(response, nullptr);
+  EXPECT_EQ(response->status.code(), StatusCode::Good);
+  EXPECT_EQ(response->subscription_id, subscription.subscription_id);
+  // Nothing more is due, so the younger, now the oldest, stays parked.
+  EXPECT_FALSE(younger->done);
+
+  connection.closed = true;
+  runtime.Detach(connection);
+  Drain(executor_);
+  EXPECT_TRUE(younger->done);
+}
+
 // Operation limits are enforced before the request reaches the application.
 // OPC UA Part 5 §6.3.11 OperationLimitsType,
 // https://reference.opcfoundation.org/Core/Part5/v105/docs/6.3.11
