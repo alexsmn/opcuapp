@@ -19,13 +19,6 @@ namespace opcua {
 
 namespace {
 
-// How often a Publish that is not the oldest queued one re-checks whether it
-// has become the oldest. ReleasePublish() wakes it when it does; this is only
-// the backstop, so it is long next to a publishing interval.
-Duration QueuedPublishRecheck() {
-  return Duration::FromSeconds(1);
-}
-
 BoostLogger logger_{LOG_NAME("ServerRuntime")};
 
 template <typename Response>
@@ -431,6 +424,26 @@ void ServerRuntime::RemoveSessionSubscriptions(
   });
 }
 
+Awaitable<void> ServerRuntime::ParkWhileAttached(
+    const ConnectionState& connection,
+    std::shared_ptr<PendingPublish> pending) {
+  auto wake = std::make_shared<base::AsyncCompletion>(executor_);
+  connection_waits_.emplace(&connection, wake);
+  pending->wake = wake;
+  co_await wake->Wait();
+  if (pending->wake == wake)
+    pending->wake.reset();
+
+  // Detach() erases what it wakes; any other waker leaves the entry.
+  const auto [first, last] = connection_waits_.equal_range(&connection);
+  for (auto it = first; it != last; ++it) {
+    if (it->second == wake) {
+      connection_waits_.erase(it);
+      break;
+    }
+  }
+}
+
 Awaitable<void> ServerRuntime::DelayWhileAttached(
     const ConnectionState& connection,
     Duration delay,
@@ -609,11 +622,11 @@ Awaitable<ResponseBody> ServerRuntime::Handle(ConnectionState& connection,
             // take the notification while an older one waited out its
             // keep-alive -- and a client that reads its oldest outstanding
             // Publish first then never saw it (backlog 1191). A younger one
-            // stays parked until ReleasePublish() wakes it as the oldest; the
-            // re-check is only a backstop.
+            // parks, with no timer, until it is the oldest: ReleasePublish()
+            // and an eviction in AdmitPublish() wake it then, and Detach()
+            // wakes it when its connection goes.
             if (!IsOldestPublish(token, pending)) {
-              co_await DelayWhileAttached(connection, QueuedPublishRecheck(),
-                                          pending);
+              co_await ParkWhileAttached(connection, pending);
               continue;
             }
 

@@ -182,6 +182,13 @@ class ServerRuntime {
       const ConnectionState& connection,
       Duration delay,
       std::shared_ptr<PendingPublish> pending = nullptr);
+  // Parks `pending`, a Publish that is not the oldest queued for its session,
+  // until something wakes it: ReleasePublish() or an eviction in AdmitPublish()
+  // when it becomes the oldest, or Detach() when its connection goes. No timer:
+  // nothing else can make it the oldest.
+  [[nodiscard]] Awaitable<void> ParkWhileAttached(
+      const ConnectionState& connection,
+      std::shared_ptr<PendingPublish> pending);
 
   SessionMap sessions_;
   std::unordered_map<SubscriptionId, NodeId> subscription_owners_;

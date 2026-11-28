@@ -383,25 +383,25 @@ TEST_F(ConfiguredRuntimeTest, QueuedPublishRequestsAreAnsweredOldestFirst) {
   auto older = StartAwaitable<ResponseBody>(
       executor_, runtime.Handle(connection, RequestBody{PublishRequest{}}));
   Drain(executor_);
-  ASSERT_EQ(scheduled_tasks.size(), 1u);
   auto younger = StartAwaitable<ResponseBody>(
       executor_, runtime.Handle(connection, RequestBody{PublishRequest{}}));
   Drain(executor_);
-  ASSERT_EQ(scheduled_tasks.size(), 2u);
   ASSERT_FALSE(older->done);
   ASSERT_FALSE(younger->done);
 
-  // A response is due, and the YOUNGER request's wait ends first.
+  // A response is due. End the waits youngest first, as the two delays used
+  // to race: the older request must still be the one answered, and the
+  // younger must still be waiting when it is.
   now_ = now_ + Duration::FromSeconds(1);
-  scheduled_tasks[1]();
-  Drain(executor_);
+  const std::vector<std::function<void()>> waits = scheduled_tasks;
+  for (auto it = waits.rbegin(); it != waits.rend(); ++it) {
+    (*it)();
+    Drain(executor_);
+    if (younger->done)
+      break;
+  }
   EXPECT_FALSE(younger->done)
       << "a younger Publish must not be answered while an older one waits";
-  EXPECT_FALSE(older->done);
-
-  // The older one's wait ends: it takes the response.
-  scheduled_tasks[0]();
-  Drain(executor_);
   ASSERT_TRUE(older->done);
   const auto* response = std::get_if<PublishResponse>(&*older->value);
   ASSERT_NE(response, nullptr);
@@ -414,6 +414,69 @@ TEST_F(ConfiguredRuntimeTest, QueuedPublishRequestsAreAnsweredOldestFirst) {
   runtime.Detach(connection);
   Drain(executor_);
   EXPECT_TRUE(younger->done);
+}
+
+// Evicting the oldest queued Publish makes the next one the oldest, and it
+// answers what is due at once rather than at the end of its own wait. No
+// scheduled task is fired here. Both requests share one connection, so the
+// eviction's wake of the evicted request's connection reaches the next one
+// too; AdmitPublish's explicit wake of the new oldest is what covers a next
+// request on another connection, which this fixture does not build.
+TEST_F(ConfiguredRuntimeTest, EvictingTheOldestPublishWakesTheNext) {
+  std::vector<std::function<void()>> scheduled_tasks;
+
+  ServerRuntime runtime{ServerRuntimeContext{
+      .executor = AnyExecutor{executor_},
+      .session_manager = session_manager_,
+      .callbacks =
+          services_.MakeCallbacks(AnyExecutor{executor_}, backing_states_),
+      .subscription_limits = {.max_publish_requests_per_session = 2},
+      .now = [this] { return now_; },
+      .post_delayed_task =
+          [&](Duration, std::function<void()> task) {
+            scheduled_tasks.push_back(std::move(task));
+          },
+  }};
+
+  ConnectionState connection = Activate(runtime);
+  const auto subscription = std::get<CreateSubscriptionResponse>(WaitAwaitable(
+      executor_,
+      runtime.Handle(connection,
+                     RequestBody{CreateSubscriptionRequest{
+                         .parameters = {.publishing_interval_ms = 100,
+                                        .lifetime_count = 60,
+                                        .max_keep_alive_count = 3,
+                                        .publishing_enabled = true}}})));
+  ASSERT_EQ(subscription.status.code(), StatusCode::Good);
+
+  auto first = StartAwaitable<ResponseBody>(
+      executor_, runtime.Handle(connection, RequestBody{PublishRequest{}}));
+  auto second = StartAwaitable<ResponseBody>(
+      executor_, runtime.Handle(connection, RequestBody{PublishRequest{}}));
+  Drain(executor_);
+  ASSERT_FALSE(first->done);
+  ASSERT_FALSE(second->done);
+
+  // A response comes due; then a third Publish evicts the first.
+  now_ = now_ + Duration::FromSeconds(1);
+  auto third = StartAwaitable<ResponseBody>(
+      executor_, runtime.Handle(connection, RequestBody{PublishRequest{}}));
+  Drain(executor_);
+
+  ASSERT_TRUE(first->done);
+  EXPECT_EQ(std::get<PublishResponse>(*first->value).status.code(),
+            StatusCode::Bad_TooManyPublishRequests);
+  ASSERT_TRUE(second->done) << "the new oldest must be woken by the eviction";
+  const auto* response = std::get_if<PublishResponse>(&*second->value);
+  ASSERT_NE(response, nullptr);
+  EXPECT_EQ(response->status.code(), StatusCode::Good);
+  EXPECT_EQ(response->subscription_id, subscription.subscription_id);
+  EXPECT_FALSE(third->done);
+
+  connection.closed = true;
+  runtime.Detach(connection);
+  Drain(executor_);
+  EXPECT_TRUE(third->done);
 }
 
 // Operation limits are enforced before the request reaches the application.
