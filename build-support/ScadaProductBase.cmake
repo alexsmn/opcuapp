@@ -554,7 +554,7 @@ unset(_scada_linter)
 # default to the offscreen platform on macOS -- `scada_qt_offscreen_platform.h`
 # beside this file, which every product reaches by putting this directory on
 # its test targets' include path, plus the client's Qt-native equivalent in
-# `client/aui/test/qt/app_environment.h` -- so that a `ctest` run stops
+# `aui/test/qt/app_environment.h` -- so that a `ctest` run stops
 # bouncing a Dock icon and stealing focus once per case.
 #
 # Which targets. Every EXECUTABLE named `*_unittests` or `*_tests` the walk
@@ -621,9 +621,9 @@ unset(_scada_linter)
 # `graph_qt` and `view_manager_qt` were both in exactly that position until
 # 2026-09-20 and were covered only by accident, because the client, whose
 # qtbase keeps its default features, is what splices them in (backlog 808).
-# All five products with Qt tests now ask for the feature: `client` by keeping
+# All six products with Qt tests now ask for the feature: `client` by keeping
 # the defaults, `display`, `designer`, `graph_qt` and `view_manager_qt` by
-# naming it. **A new product with Qt tests must do the same**, and nothing
+# naming it, and `aui` through the closure it consumes (`core`, `graph_qt`). **A new product with Qt tests must do the same**, and nothing
 # reports it if you forget -- the configure message below says how many
 # targets were imported, and its absence is the only sign.
 # `display/vcpkg.json`'s `$comment` is the reference for the mechanism.
