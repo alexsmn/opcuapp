@@ -200,6 +200,26 @@ TEST(EventFilterTest, StandardFieldListsNameOnlyStandardFields) {
   EXPECT_EQ(condition[8],
             std::vector<std::string>{std::string{kConditionIdFieldName}});
   EXPECT_EQ(condition[9], (std::vector<std::string>{"AckedState", "Id"}));
+
+  const auto& alarm = AlarmEventFieldPaths();
+  ASSERT_EQ(alarm.size(), 11u);
+  EXPECT_TRUE(std::equal(condition.begin(), condition.end(), alarm.begin()));
+  EXPECT_EQ(alarm[10], (std::vector<std::string>{"ActiveState", "Id"}));
+}
+
+// A third-party alarm's AckedState/Id and ActiveState/Id both read back
+// (OPC UA Part 9 §5.7.2 and §5.8.2, backlog 1055).
+TEST(EventFilterTest, ReconstructEventReadsAlarmFields) {
+  const auto& paths = AlarmEventFieldPaths();
+  std::vector<Variant> fields(paths.size());
+  fields[0] = Variant{ByteString{'x', 'y', 'z'}};
+  fields[8] = Variant{NodeId{7, 3}};
+  fields[9] = Variant{true};
+  fields[10] = Variant{true};
+  const Event event = ReconstructEventFromFields(paths, fields);
+  EXPECT_EQ(event.condition_id, (NodeId{7, 3}));
+  EXPECT_TRUE(event.acked);
+  EXPECT_TRUE(event.active);
 }
 
 TEST(EventFilterTest, KnownFieldPathsAreFoundByCount) {
@@ -210,6 +230,7 @@ TEST(EventFilterTest, KnownFieldPathsAreFoundByCount) {
       &ScadaConditionEventFieldPaths());
   EXPECT_EQ(KnownEventFieldPathsForCount(8), &StandardEventFieldPaths());
   EXPECT_EQ(KnownEventFieldPathsForCount(10), &ConditionEventFieldPaths());
+  EXPECT_EQ(KnownEventFieldPathsForCount(11), &AlarmEventFieldPaths());
   EXPECT_EQ(KnownEventFieldPathsForCount(3), nullptr);
 }
 

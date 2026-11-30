@@ -67,6 +67,17 @@ const std::vector<std::vector<std::string>>& ConditionEventFieldPaths() {
   return *kFields;
 }
 
+const std::vector<std::vector<std::string>>& AlarmEventFieldPaths() {
+  static const base::NoDestructor<std::vector<std::vector<std::string>>>
+      kFields([] {
+        std::vector<std::vector<std::string>> fields =
+            ConditionEventFieldPaths();
+        fields.push_back({"ActiveState", "Id"});
+        return fields;
+      }());
+  return *kFields;
+}
+
 const std::vector<std::vector<std::string>>& ScadaConditionEventFieldPaths() {
   static const base::NoDestructor<std::vector<std::vector<std::string>>>
       kFields([] {
@@ -82,7 +93,8 @@ const std::vector<std::vector<std::string>>* KnownEventFieldPathsForCount(
     std::size_t count) {
   for (const auto* paths :
        {&DefaultEventFieldPaths(), &ScadaConditionEventFieldPaths(),
-        &ConditionEventFieldPaths(), &StandardEventFieldPaths()}) {
+        &AlarmEventFieldPaths(), &ConditionEventFieldPaths(),
+        &StandardEventFieldPaths()}) {
     if (paths->size() == count) {
       return paths;
     }

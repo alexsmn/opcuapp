@@ -72,6 +72,14 @@ const std::vector<std::vector<std::string>>& StandardEventFieldPaths();
 // the caller then falls back to StandardEventFieldPaths.
 const std::vector<std::vector<std::string>>& ConditionEventFieldPaths();
 
+// ConditionEventFieldPaths plus ActiveState/Id (OPC UA Part 9 §5.8.2
+// AlarmConditionType,
+// https://reference.opcfoundation.org/Core/Part9/v105/docs/5.8.2), so a
+// third-party server's alarm reports whether it still stands. A server that
+// knows AcknowledgeableConditionType but not AlarmConditionType may reject the
+// whole filter; the caller then falls back to ConditionEventFieldPaths.
+const std::vector<std::vector<std::string>>& AlarmEventFieldPaths();
+
 // DefaultEventFieldPaths plus our own server's Condition fields: ConditionId
 // and ActiveState/Id (OPC UA Part 9 §5.8.2 AlarmConditionType,
 // https://reference.opcfoundation.org/Core/Part9/v105/docs/5.8.2), appended so
@@ -82,7 +90,7 @@ const std::vector<std::vector<std::string>>& ConditionEventFieldPaths();
 const std::vector<std::vector<std::string>>& ScadaConditionEventFieldPaths();
 
 // The known field-path list `count` event fields were selected with: an
-// EventFieldList carries no field names, and the four lists above have four
+// EventFieldList carries no field names, and the five lists above have five
 // different lengths. Null for any other count.
 const std::vector<std::vector<std::string>>* KnownEventFieldPathsForCount(
     std::size_t count);
