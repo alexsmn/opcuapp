@@ -11,6 +11,7 @@
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
 #include <chrono>
+#include <tuple>
 #include <utility>
 #include <variant>
 
@@ -21,6 +22,12 @@ namespace {
 constexpr double kDefaultPublishingIntervalMs = 500.0;
 constexpr std::uint32_t kDefaultLifetimeCount = 3000;
 constexpr std::uint32_t kDefaultMaxKeepAliveCount = 10000;
+
+// Namespace-0 ids of the ConditionType ObjectType and its ConditionRefresh2
+// Method (OPC UA Part 9 §5.5.8 ConditionRefresh2 Method,
+// https://reference.opcfoundation.org/Core/Part9/v105/docs/5.5.8).
+constexpr NumericId kConditionTypeId = 2782;
+constexpr NumericId kConditionRefresh2MethodId = 12912;
 
 }  // namespace
 
@@ -60,6 +67,10 @@ class ClientSubscription::View final : public MonitoredItemSubscription {
 
   void Close(Status status) override {
     owner_->CloseView(state_, std::move(status));
+  }
+
+  void RequestConditionRefresh(MonitoredItemId item_id) override {
+    owner_->RequestConditionRefresh(state_, item_id);
   }
 
  private:
@@ -263,13 +274,18 @@ void ClientSubscription::SpawnCreateMonitoredItem(
             std::move(trace_parent));
         if (result.ok()) {
           bool still_owned = false;
+          bool refresh = false;
           {
             std::lock_guard lock{self->mutex_};
             if (auto it = self->items_by_local_id_.find(local_id);
                 it != self->items_by_local_id_.end()) {
               it->second.server_id = result->monitored_item_id;
               still_owned = true;
+              refresh = std::exchange(it->second.refresh_pending, false);
             }
+          }
+          if (refresh) {
+            self->SpawnConditionRefresh(result->monitored_item_id);
           }
           // The view removed the item (or went away) while the create was in
           // flight; undo it rather than leak it on the server.
@@ -290,6 +306,50 @@ void ClientSubscription::SpawnCreateMonitoredItem(
               view, MonitoredItemNotification{.client_handle = client_handle,
                                               .value = std::move(value)});
         }
+      });
+}
+
+void ClientSubscription::RequestConditionRefresh(
+    const std::shared_ptr<ViewState>& view,
+    std::uint32_t local_id) {
+  MonitoredItemId server_id = 0;
+  {
+    std::lock_guard lock{mutex_};
+    auto it = items_by_local_id_.find(local_id);
+    // Only the view that owns the item may refresh it.
+    if (it == items_by_local_id_.end() || it->second.view.lock() != view) {
+      return;
+    }
+    if (it->second.server_id == 0) {
+      // Still being created, or refused (then it never gets a server id and
+      // the request lapses with it).
+      it->second.refresh_pending = true;
+      return;
+    }
+    server_id = it->second.server_id;
+  }
+  SpawnConditionRefresh(server_id);
+}
+
+void ClientSubscription::SpawnConditionRefresh(MonitoredItemId server_id) {
+  CoSpawn(
+      session_.any_executor(), weak_from_this(),
+      [server_id](std::shared_ptr<ClientSubscription> self) -> Awaitable<void> {
+        if (!self->impl_) {
+          co_return;
+        }
+        // OPC UA Part 9 §5.5.8 ConditionRefresh2 Method,
+        // https://reference.opcfoundation.org/Core/Part9/v105/docs/5.5.8:
+        // called on the ConditionType with the SubscriptionId and the
+        // MonitoredItemId. ConditionRefresh (§5.5.7) is deliberately not the
+        // fallback: it refreshes every event item of the subscription, and
+        // this one is shared by every view. The session logs the outcome; a
+        // server without it simply sends no refresh.
+        std::ignore = co_await self->session_.Call(
+            ServiceContext{}, NodeId{kConditionTypeId, 0},
+            NodeId{kConditionRefresh2MethodId, 0},
+            {Variant{UInt32{self->impl_->subscription_id()}},
+             Variant{UInt32{server_id}}});
       });
 }
 

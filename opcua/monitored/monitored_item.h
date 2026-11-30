@@ -63,6 +63,15 @@ class MonitoredItemSubscription {
       std::size_t max_count) = 0;
 
   virtual void Close(Status status) = 0;
+
+  // Asks the server to resend, on the event item `item_id`, the current state
+  // of every Condition it still retains, bracketed by a RefreshStartEvent and
+  // a RefreshEndEvent: Part 9 §5.5.8 ConditionRefresh2,
+  // https://reference.opcfoundation.org/Core/Part9/v105/docs/5.5.8. Best
+  // effort and fire-and-forget: a server that refuses the call simply sends
+  // nothing. The default does nothing, for subscriptions with no server
+  // behind them.
+  virtual void RequestConditionRefresh(MonitoredItemId item_id) {}
 };
 
 }  // namespace opcua

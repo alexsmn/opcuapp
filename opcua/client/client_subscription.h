@@ -98,6 +98,12 @@ class ClientSubscription
       const std::shared_ptr<ViewState>& view,
       std::span<const MonitoredItemId> item_ids);
   void CloseView(const std::shared_ptr<ViewState>& view, Status status);
+  // Calls ConditionRefresh2 for `local_id` once its create has completed; see
+  // MonitoredItemSubscription::RequestConditionRefresh.
+  void RequestConditionRefresh(const std::shared_ptr<ViewState>& view,
+                               std::uint32_t local_id);
+  // Sends the ConditionRefresh2 call for the server-side item `server_id`.
+  void SpawnConditionRefresh(MonitoredItemId server_id);
 
   void EnsureCreated();
   void StartPublishLoop();
@@ -130,6 +136,9 @@ class ClientSubscription
   struct ItemRecord {
     std::weak_ptr<ViewState> view;
     MonitoredItemId server_id = 0;
+    // A ConditionRefresh2 asked for before the create completed; sent as soon
+    // as `server_id` is known.
+    bool refresh_pending = false;
   };
 
   ClientSession& session_;
