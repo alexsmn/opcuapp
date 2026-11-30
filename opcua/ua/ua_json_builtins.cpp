@@ -637,8 +637,8 @@ value Encode(const DataValue& value) {
     json["UaType"] = static_cast<std::uint64_t>(value.value.type());
     json["Value"] = EncodeVariantPayload(value.value);
   }
-  if (!IsGood(value.status_code))
-    json["StatusCode"] = Encode(Status{value.status_code});
+  if (value.has_status())
+    json["StatusCode"] = Encode(value.status());
   if (!value.source_timestamp.is_null())
     json["SourceTimestamp"] = Encode(value.source_timestamp);
   if (!value.server_timestamp.is_null())
@@ -663,7 +663,7 @@ void Decode(const value& json, DataValue& value) {
   if (const boost::json::value* status = obj.if_contains("StatusCode")) {
     Status decoded{StatusCode::Good};
     Decode(*status, decoded);
-    value.status_code = decoded.code();
+    value.set_status(decoded);
   }
   if (const boost::json::value* timestamp = obj.if_contains("SourceTimestamp"))
     Decode(*timestamp, value.source_timestamp);

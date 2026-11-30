@@ -510,6 +510,68 @@ TEST_F(SecureChannelServerBasic256Sha256Test,
             "Renew presented a different client certificate");
 }
 
+// A SignAndEncrypt response larger than the client's ReceiveBufferSize is
+// split into signed and encrypted chunks no larger than it, which the real
+// client verifies, decrypts and reassembles (OPC UA Part 6 §6.7.2.5.1,
+// https://reference.opcfoundation.org/Core/Part6/v105/docs/6.7.2.5.1; backlog
+// 824).
+TEST_F(SecureChannelServerBasic256Sha256Test,
+       ALargeResponseIsChunkedAndReassembled) {
+  const auto client_pk = GenerateSelfSignedRsa();
+  const auto server_pk = GenerateSelfSignedRsa();
+  SecureChannel server{BuildServerConfig(server_pk), /*channel_id=*/31};
+  server.SetOutboundLimits({.max_chunk_size = 8192});
+
+  auto state = std::make_shared<LoopbackState>();
+  state->server = &server;
+  auto client_transport = MakeClientTransport(state);
+  ASSERT_TRUE(
+      opcua::WaitAwaitable(executor_, client_transport->Connect()).good());
+  ClientSecureChannel client{
+      *client_transport, BuildClientSecurity(client_pk, server_pk.cert_pem)};
+  ASSERT_TRUE(opcua::WaitAwaitable(executor_, client.Open()).good());
+
+  std::vector<char> payload(30000);
+  for (std::size_t i = 0; i < payload.size(); ++i)
+    payload[i] = static_cast<char>(i * 13 + 1);
+  const std::uint32_t request_id = client.NextRequestId();
+  // The client's own request is one chunk; the echo comes back chunked.
+  ASSERT_TRUE(opcua::WaitAwaitable(
+                  executor_, client.SendServiceRequest(request_id, payload))
+                  .good());
+
+  const std::string& reply = state->incoming.back();
+  std::size_t offset = 0;
+  std::size_t chunk_count = 0;
+  while (offset < reply.size()) {
+    std::uint32_t size = 0;
+    std::memcpy(&size, reply.data() + offset + 4, sizeof(size));
+    EXPECT_LE(size, 8192u);
+    EXPECT_EQ(reply[offset + 3], offset + size == reply.size() ? 'F' : 'C');
+    offset += size;
+    ++chunk_count;
+  }
+  EXPECT_EQ(chunk_count, 4u);
+
+  // The loopback hands the client every chunk in one read; split them so the
+  // client transport sees one frame per read, as a socket may.
+  std::deque<std::string> frames;
+  for (offset = 0; offset < reply.size();) {
+    std::uint32_t size = 0;
+    std::memcpy(&size, reply.data() + offset + 4, sizeof(size));
+    frames.push_back(reply.substr(offset, size));
+    offset += size;
+  }
+  state->incoming.pop_back();
+  for (auto& frame : frames)
+    state->incoming.push_back(std::move(frame));
+
+  auto response = opcua::WaitAwaitable(executor_, client.ReadServiceResponse());
+  ASSERT_TRUE(response.ok());
+  EXPECT_EQ(response->request_id, request_id);
+  EXPECT_EQ(response->body, payload);
+}
+
 TEST(SequenceNumberTest, FollowsByOneAndWrapsOnlyNearTheTop) {
   EXPECT_TRUE(IsNextSequenceNumber(1, 2));
   EXPECT_FALSE(IsNextSequenceNumber(1, 1));

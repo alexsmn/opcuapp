@@ -45,7 +45,27 @@ class DataValue {
   bool operator==(const DataValue& other) const {
     return source_timestamp == other.source_timestamp &&
            server_timestamp == other.server_timestamp && value == other.value &&
-           qualifier == other.qualifier && status_code == other.status_code;
+           qualifier == other.qualifier && status_code == other.status_code &&
+           status_info_bits == other.status_info_bits;
+  }
+
+  // The full 32-bit StatusCode as it goes on the wire: `status_code` in the
+  // high half, `status_info_bits` in the low.
+  Status status() const {
+    return Status::FromFullCode((static_cast<unsigned>(status_code) << 16) |
+                                status_info_bits);
+  }
+
+  // True when the wire StatusCode is not plain Good: the encodings omit the
+  // field only then (OPC UA Part 6 §5.2.2.17 DataValue).
+  bool has_status() const {
+    return !IsGood(status_code) || status_info_bits != 0;
+  }
+
+  // Sets both halves from a full wire StatusCode.
+  void set_status(Status status) {
+    status_code = status.code();
+    status_info_bits = static_cast<std::uint16_t>(status.full_code() & 0xFFFF);
   }
 
   Variant value;
@@ -53,6 +73,11 @@ class DataValue {
   DateTime source_timestamp;
   DateTime server_timestamp;
   StatusCode status_code = StatusCode::Good;
+  // Low 16 bits of the StatusCode: InfoType, InfoBits and the
+  // Structure/SemanticsChanged flags (see kStatusInfoTypeDataValue). Zero for
+  // nearly every value; the Overflow bit of a queued data change is the case
+  // that sets it.
+  std::uint16_t status_info_bits = 0;
 };
 
 inline std::ostream& operator<<(std::ostream& stream, const DataValue& v) {

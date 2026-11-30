@@ -110,6 +110,19 @@ class ServerSubscription {
   ua::SetMonitoringModeResponse SetMonitoringMode(
       const ua::SetMonitoringModeRequest& request);
 
+  // Restarts the lifetime counter: a Publish request is available to this
+  // subscription, or a service call named it. OPC UA Part 4 §5.14.1.1
+  // Description, item 8,
+  // https://reference.opcfoundation.org/Core/Part4/v105/docs/5.14.1.1
+  void ResetLifetime(DateTime now) { lifetime_reset_time_ = now; }
+  // True once lifetime_count publishing intervals have passed since the last
+  // ResetLifetime: the client is presumed gone and the subscription closes.
+  [[nodiscard]] bool IsLifetimeExpired(DateTime now) const;
+  // The Publish response that reports this subscription's expiry: one
+  // StatusChangeNotification carrying Bad_Timeout (§5.14.1.1 item 8). Takes a
+  // sequence number.
+  [[nodiscard]] PublishResponse MakeTimeoutNotification(DateTime now);
+
   std::vector<StatusCode> Acknowledge(
       const std::vector<UInt32>& sequence_numbers);
   std::optional<PublishResponse> TryPublish(DateTime now);
@@ -179,7 +192,11 @@ class ServerSubscription {
   void QueueEventFields(Item& item, std::vector<Variant> event_fields);
   void QueueItemStatus(Item& item, Status status);
   void QueueNotification(Item& item, NotificationData notification);
+  // Drops one queued notification of `item` when its queue is over its size,
+  // flagging the survivor with the Overflow InfoBit.
   void EnforceQueueLimit(const Item& item);
+  // Sets the Overflow InfoBit on every value of a data-change notification.
+  static void SetOverflowBit(NotificationData& notification);
 
   SubscriptionId subscription_id_;
   SubscriptionParameters parameters_;
@@ -195,6 +212,8 @@ class ServerSubscription {
 
   bool initial_message_sent_ = false;
   std::optional<DateTime> last_publish_time_;
+  // When the lifetime counter last restarted; see ResetLifetime.
+  DateTime lifetime_reset_time_;
 
   std::unordered_map<MonitoredItemId, std::shared_ptr<Item>> items_;
   std::deque<QueuedNotification> pending_notifications_;

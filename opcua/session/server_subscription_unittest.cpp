@@ -100,7 +100,8 @@ class SubscriptionHarness {
   std::vector<UInt32> CreateItems(
       std::size_t count,
       UInt32 queue_size,
-      MonitoringMode monitoring_mode = MonitoringMode::Reporting) {
+      MonitoringMode monitoring_mode = MonitoringMode::Reporting,
+      bool discard_oldest = true) {
     CreateMonitoredItemsRequest request{.subscription_id = kSubscriptionId};
     std::vector<UInt32> client_handles;
     for (std::size_t i = 0; i < count; ++i) {
@@ -113,7 +114,7 @@ class SubscriptionHarness {
            .monitoring_mode = monitoring_mode,
            .requested_parameters = {.client_handle = client_handle,
                                     .queue_size = queue_size,
-                                    .discard_oldest = true}});
+                                    .discard_oldest = discard_oldest}});
     }
     const auto response = subscription_.CreateMonitoredItems(request);
     EXPECT_EQ(response.results.size(), count);
@@ -453,6 +454,117 @@ TEST(ServerSubscriptionTest, QueueOverflowCapsQueuedDataChanges) {
   const auto publish = harness.subscription().TryPublish(harness.At(100));
   ASSERT_TRUE(publish.has_value());
   EXPECT_EQ(DataChangeValues(*publish), (std::vector<double>{1.0, 2.0}));
+}
+
+// The Overflow InfoBits of the data changes in one PublishResponse, in wire
+// order.
+std::vector<bool> DataChangeOverflowBits(const PublishResponse& publish) {
+  std::vector<bool> bits;
+  for (const auto& notification :
+       publish.notification_message.notification_data) {
+    const auto* data_change =
+        std::get_if<DataChangeNotification>(&notification);
+    if (!data_change)
+      continue;
+    for (const auto& item : data_change->monitored_items) {
+      bits.push_back((item.value.status_info_bits & kStatusInfoBitOverflow) !=
+                     0);
+      if ((item.value.status_info_bits & kStatusInfoBitOverflow) != 0) {
+        EXPECT_NE(item.value.status_info_bits & kStatusInfoTypeDataValue, 0)
+            << "Overflow without InfoType=DataValue";
+      }
+    }
+  }
+  return bits;
+}
+
+// Pushes `values` to one item and returns the next publish's values and
+// overflow bits.
+struct QueuedResult {
+  std::vector<double> values;
+  std::vector<bool> overflow;
+};
+
+QueuedResult QueueThenPublish(UInt32 queue_size,
+                              bool discard_oldest,
+                              const std::vector<double>& values) {
+  SubscriptionHarness harness{DefaultParameters(),
+                              ParseTime("2026-04-20 10:00:00")};
+  const auto client_handles = harness.CreateItems(
+      1, queue_size, MonitoringMode::Reporting, discard_oldest);
+  const UInt32 backing_handle = harness.BackingHandleFor(client_handles[0]);
+  for (const double value : values) {
+    harness.backing().PushDataChange(
+        backing_handle,
+        DataValue{Variant{value}, {}, harness.start(), harness.start()});
+  }
+  harness.Drain();
+  const auto publish = harness.subscription().TryPublish(harness.At(100));
+  EXPECT_TRUE(publish.has_value());
+  if (!publish.has_value())
+    return {};
+  return {.values = DataChangeValues(*publish),
+          .overflow = DataChangeOverflowBits(*publish)};
+}
+
+// OPC UA Part 4 §5.13.1.5 Queue parameters: with discardOldest TRUE "the
+// oldest value gets deleted from the queue and the next value in the queue
+// gets the flag set",
+// https://reference.opcfoundation.org/Core/Part4/v105/docs/5.13.1.5
+TEST(ServerSubscriptionTest, DiscardingTheOldestFlagsTheNextValue) {
+  const auto result = QueueThenPublish(/*queue_size=*/2,
+                                       /*discard_oldest=*/true, {0, 1, 2});
+  EXPECT_EQ(result.values, (std::vector<double>{1.0, 2.0}));
+  EXPECT_EQ(result.overflow, (std::vector<bool>{true, false}));
+}
+
+// §5.13.1.5: with discardOldest FALSE "the last value added to the queue gets
+// replaced with the new value. The new value gets the flag set". The new value
+// used to be the one dropped, freezing a full queue on stale data.
+TEST(ServerSubscriptionTest, DiscardingTheNewestReplacesTheLastValue) {
+  const auto result = QueueThenPublish(/*queue_size=*/2,
+                                       /*discard_oldest=*/false, {0, 1, 2, 3});
+  EXPECT_EQ(result.values, (std::vector<double>{0.0, 3.0}));
+  EXPECT_EQ(result.overflow, (std::vector<bool>{false, true}));
+}
+
+// Table 177 DataValue InfoBits: Overflow "shall only be set if the
+// MonitoredItem queue size is greater than 1". A queue of one keeps the newest
+// value whichever policy is set.
+TEST(ServerSubscriptionTest, AQueueOfOneNeverSetsOverflow) {
+  for (const bool discard_oldest : {true, false}) {
+    const auto result =
+        QueueThenPublish(/*queue_size=*/1, discard_oldest, {0, 1, 2});
+    EXPECT_EQ(result.values, (std::vector<double>{2.0})) << discard_oldest;
+    EXPECT_EQ(result.overflow, (std::vector<bool>{false})) << discard_oldest;
+  }
+}
+
+// OPC UA Part 4 §5.14.1.1 Description, item 8: the lifetime runs out after
+// lifetime_count publishing intervals with no reset, and the expiry is
+// reported as one StatusChangeNotification carrying Bad_Timeout under the next
+// sequence number,
+// https://reference.opcfoundation.org/Core/Part4/v105/docs/5.14.1.1
+TEST(ServerSubscriptionTest, LifetimeExpiresAfterLifetimeCountIntervals) {
+  SubscriptionHarness harness{DefaultParameters(),
+                              ParseTime("2026-04-20 10:00:00")};
+  // 60 x 100 ms.
+  EXPECT_FALSE(harness.subscription().IsLifetimeExpired(harness.At(5999)));
+  EXPECT_TRUE(harness.subscription().IsLifetimeExpired(harness.At(6000)));
+
+  harness.subscription().ResetLifetime(harness.At(5000));
+  EXPECT_FALSE(harness.subscription().IsLifetimeExpired(harness.At(10999)));
+  EXPECT_TRUE(harness.subscription().IsLifetimeExpired(harness.At(11000)));
+
+  const auto timeout =
+      harness.subscription().MakeTimeoutNotification(harness.At(11000));
+  EXPECT_EQ(timeout.subscription_id, kSubscriptionId);
+  EXPECT_EQ(timeout.notification_message.sequence_number, 1u);
+  ASSERT_EQ(timeout.notification_message.notification_data.size(), 1u);
+  const auto* status_change = std::get_if<StatusChangeNotification>(
+      &timeout.notification_message.notification_data[0]);
+  ASSERT_NE(status_change, nullptr);
+  EXPECT_EQ(status_change->status, StatusCode::Bad_Timeout);
 }
 
 TEST(ServerSubscriptionTest, AppliesAbsoluteDeadbandFilter) {

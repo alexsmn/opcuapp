@@ -133,6 +133,15 @@ Awaitable<bool> TcpConnection::ProcessFrame(transport::WriteQueue& write_queue,
       }
 
       hello_received_ = true;
+      // Responses are chunked to what the client said it can receive (OPC UA
+      // Part 6 §7.1.2.3 Hello Message,
+      // https://reference.opcfoundation.org/Core/Part6/v105/docs/7.1.2.3):
+      // the Acknowledge's SendBufferSize is already min(client
+      // ReceiveBufferSize, our SendBufferSize).
+      secure_channel_.SetOutboundLimits(
+          {.max_chunk_size = negotiated.acknowledge->send_buffer_size,
+           .max_message_size = hello->max_message_size,
+           .max_chunk_count = hello->max_chunk_count});
       const auto encoded = EncodeAcknowledgeMessage(*negotiated.acknowledge);
       RecordEgress(encoded.size());
       [[maybe_unused]] auto write_result =

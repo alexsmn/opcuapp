@@ -97,7 +97,7 @@ CreateSubscriptionResponse ServerSession::CreateSubscriptionWithId(
 
 ModifySubscriptionResponse ServerSession::ModifySubscription(
     const ModifySubscriptionRequest& request) {
-  auto* subscription = FindSubscription(request.subscription_id);
+  auto* subscription = UseSubscription(request.subscription_id);
   if (!subscription)
     return {.status = StatusCode::Bad_SubscriptionIdInvalid};
   auto revised = request;
@@ -111,7 +111,7 @@ ua::SetPublishingModeResponse ServerSession::SetPublishingMode(
   response.results.reserve(request.subscription_ids.size());
 
   for (const auto subscription_id : request.subscription_ids) {
-    auto* subscription = FindSubscription(subscription_id);
+    auto* subscription = UseSubscription(subscription_id);
     if (!subscription) {
       response.results.push_back(Status{StatusCode::Bad_SubscriptionIdInvalid});
       continue;
@@ -131,7 +131,7 @@ ua::DeleteSubscriptionsResponse ServerSession::DeleteSubscriptions(
   response.results.reserve(request.subscription_ids.size());
 
   for (const auto subscription_id : request.subscription_ids) {
-    if (!FindSubscription(subscription_id)) {
+    if (!UseSubscription(subscription_id)) {
       response.results.push_back(Status{StatusCode::Bad_SubscriptionIdInvalid});
       continue;
     }
@@ -155,6 +155,8 @@ ua::TransferSubscriptionsResponse ServerSession::TransferSubscriptionsFrom(
         ua::TransferResult{.status_code = Status{status}});
   };
 
+  ExpireLapsedSubscriptions(Now());
+  source.ExpireLapsedSubscriptions(Now());
   for (const auto subscription_id : request.subscription_ids) {
     if (FindSubscription(subscription_id)) {
       push_result(StatusCode::Bad);
@@ -167,6 +169,7 @@ ua::TransferSubscriptionsResponse ServerSession::TransferSubscriptionsFrom(
       continue;
     }
 
+    source_it->second->ResetLifetime(Now());
     subscriptions_.emplace(subscription_id, std::move(source_it->second));
     publish_order_.push_back(subscription_id);
     source.EraseSubscription(subscription_id);
@@ -183,7 +186,7 @@ CreateMonitoredItemsResponse ServerSession::CreateMonitoredItems(
       operation_limits.max_monitored_items_per_call) {
     return {.status = StatusCode::Bad_TooManyMonitoredItems};
   }
-  auto* subscription = FindSubscription(request.subscription_id);
+  auto* subscription = UseSubscription(request.subscription_id);
   if (!subscription)
     return {.status = StatusCode::Bad_SubscriptionIdInvalid};
 
@@ -218,7 +221,7 @@ CreateMonitoredItemsResponse ServerSession::CreateMonitoredItems(
 
 ModifyMonitoredItemsResponse ServerSession::ModifyMonitoredItems(
     const ModifyMonitoredItemsRequest& request) {
-  auto* subscription = FindSubscription(request.subscription_id);
+  auto* subscription = UseSubscription(request.subscription_id);
   if (!subscription)
     return {.status = StatusCode::Bad_SubscriptionIdInvalid};
   auto revised = request;
@@ -230,7 +233,7 @@ ModifyMonitoredItemsResponse ServerSession::ModifyMonitoredItems(
 
 ua::DeleteMonitoredItemsResponse ServerSession::DeleteMonitoredItems(
     const ua::DeleteMonitoredItemsRequest& request) {
-  auto* subscription = FindSubscription(request.subscription_id);
+  auto* subscription = UseSubscription(request.subscription_id);
   if (!subscription) {
     ua::DeleteMonitoredItemsResponse response;
     response.response_header.service_result =
@@ -242,7 +245,7 @@ ua::DeleteMonitoredItemsResponse ServerSession::DeleteMonitoredItems(
 
 ua::SetMonitoringModeResponse ServerSession::SetMonitoringMode(
     const ua::SetMonitoringModeRequest& request) {
-  auto* subscription = FindSubscription(request.subscription_id);
+  auto* subscription = UseSubscription(request.subscription_id);
   if (!subscription) {
     ua::SetMonitoringModeResponse response;
     response.response_header.service_result =
@@ -254,6 +257,10 @@ ua::SetMonitoringModeResponse ServerSession::SetMonitoringMode(
 
 std::vector<StatusCode> ServerSession::AcknowledgePublishRequest(
     const PublishRequest& request) {
+  // A subscription whose lifetime lapsed before this request arrived is closed
+  // first, so its acknowledgements fail and the Publish that follows reports
+  // the expiry.
+  ExpireLapsedSubscriptions(Now());
   std::vector<StatusCode> ack_results(
       request.subscription_acknowledgements.size(), StatusCode::Good);
   std::unordered_map<SubscriptionId, std::vector<std::pair<size_t, UInt32>>>
@@ -289,6 +296,19 @@ std::vector<StatusCode> ServerSession::AcknowledgePublishRequest(
 
 ServerSession::PublishPollResult ServerSession::PollPublish() {
   const auto now_time = Now();
+  ExpireLapsedSubscriptions(now_time);
+  // An expiry is reported before anything else, on the first Publish request
+  // available after it (OPC UA Part 4 §5.14.1.1 Description, item 8,
+  // https://reference.opcfoundation.org/Core/Part4/v105/docs/5.14.1.1).
+  if (!timeout_notifications_.empty()) {
+    auto response = std::move(timeout_notifications_.front());
+    timeout_notifications_.pop_front();
+    return {.response = std::move(response)};
+  }
+  // This Publish request is available to every subscription of the session:
+  // each lifetime counter restarts (§5.14.1.1 item 8).
+  for (auto& [subscription_id, subscription] : subscriptions_)
+    subscription->ResetLifetime(now_time);
   const auto pending_index = FindNextReadySubscription(now_time, true);
   const auto publish_index = pending_index != kNotFound
                                  ? pending_index
@@ -361,9 +381,8 @@ PublishResponse ServerSession::Publish(const PublishRequest& request) {
   return *poll.response;
 }
 
-RepublishResponse ServerSession::Republish(
-    const RepublishRequest& request) const {
-  const auto* subscription = FindSubscription(request.subscription_id);
+RepublishResponse ServerSession::Republish(const RepublishRequest& request) {
+  const auto* subscription = UseSubscription(request.subscription_id);
   if (!subscription)
     return {.status = StatusCode::Bad_SubscriptionIdInvalid};
   return subscription->Republish(request.retransmit_sequence_number);
@@ -432,6 +451,34 @@ const ServerSubscription* ServerSession::FindSubscription(
     SubscriptionId subscription_id) const {
   const auto it = subscriptions_.find(subscription_id);
   return it != subscriptions_.end() ? it->second.get() : nullptr;
+}
+
+ServerSubscription* ServerSession::UseSubscription(
+    SubscriptionId subscription_id) {
+  ExpireLapsedSubscriptions(Now());
+  auto* subscription = FindSubscription(subscription_id);
+  // "Any Service call that uses the SubscriptionId ... resets the lifetime
+  // counter of this Subscription" (OPC UA Part 4 §5.14.1.1 item 8,
+  // https://reference.opcfoundation.org/Core/Part4/v105/docs/5.14.1.1).
+  if (subscription)
+    subscription->ResetLifetime(Now());
+  return subscription;
+}
+
+void ServerSession::ExpireLapsedSubscriptions(DateTime now) {
+  // Checked on the session's own traffic, not on a timer: a lapse only
+  // matters to the client once it sends something, and the session timeout
+  // reclaims a session nobody talks to. The order is publish_order_, so
+  // several expiries are reported in the order the subscriptions were made.
+  const std::vector<SubscriptionId> ids = publish_order_;
+  for (const auto subscription_id : ids) {
+    auto* subscription = FindSubscription(subscription_id);
+    if (!subscription || !subscription->IsLifetimeExpired(now))
+      continue;
+    timeout_notifications_.push_back(
+        subscription->MakeTimeoutNotification(now));
+    EraseSubscription(subscription_id);
+  }
 }
 
 void ServerSession::EraseSubscription(SubscriptionId subscription_id) {

@@ -10,6 +10,7 @@
 
 #include "opcua/services/service_context.h"
 
+#include <deque>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -86,7 +87,8 @@ class ServerSession : private ServerSessionContext {
       const PublishRequest& request);
   PublishPollResult PollPublish();
   PublishResponse Publish(const PublishRequest& request);
-  RepublishResponse Republish(const RepublishRequest& request) const;
+  // Not const: naming the subscription restarts its lifetime counter.
+  RepublishResponse Republish(const RepublishRequest& request);
   ua::BrowseResponse StoreBrowseResults(
       ua::BrowseResponse response,
       size_t requested_max_references_per_node);
@@ -113,6 +115,15 @@ class ServerSession : private ServerSessionContext {
   const ServerSubscription* FindSubscription(
       SubscriptionId subscription_id) const;
   void EraseSubscription(SubscriptionId subscription_id);
+  // FindSubscription for a service call that names the subscription: closes
+  // lapsed subscriptions first, then restarts the found one's lifetime.
+  ServerSubscription* UseSubscription(SubscriptionId subscription_id);
+  // Closes every subscription whose lifetime count of publishing intervals has
+  // passed with no Publish request available and no service call naming it,
+  // queueing its Bad_Timeout StatusChangeNotification for the next Publish.
+  // OPC UA Part 4 §5.14.1.1 Description, item 8,
+  // https://reference.opcfoundation.org/Core/Part4/v105/docs/5.14.1.1
+  void ExpireLapsedSubscriptions(DateTime now);
   void AdvancePublishCursorAfter(size_t index);
   size_t FindNextReadySubscription(DateTime now, bool require_pending) const;
   void RefreshNextSubscriptionId();
@@ -129,6 +140,8 @@ class ServerSession : private ServerSessionContext {
   ua::BrowseResult ResumeBrowseResult(const ByteString& continuation_point);
 
   SubscriptionMap subscriptions_;
+  // Expiry reports not yet handed to a Publish request, oldest first.
+  std::deque<PublishResponse> timeout_notifications_;
   BrowseContinuationMap browse_continuations_;
   std::vector<SubscriptionId> publish_order_;
   SubscriptionId next_subscription_id_ = 1;

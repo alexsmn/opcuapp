@@ -8,6 +8,8 @@
 
 #include <gtest/gtest.h>
 
+#include <cstring>
+
 #include <deque>
 #include <optional>
 #include <stdexcept>
@@ -377,6 +379,51 @@ TEST_F(TcpConnectionTest, ReassemblesMultiChunkSecureMessage) {
   EXPECT_EQ(received_payloads[0],
             (std::vector<char>{'p', 'a', 'r', 't', '1', 'p', 'a', 'r', 't', '2',
                                'e', 'n', 'd'}));
+}
+
+// The Hello's buffer sizes govern what the server sends back (OPC UA Part 6
+// §7.1.2.3 Hello Message,
+// https://reference.opcfoundation.org/Core/Part6/v105/docs/7.1.2.3): a large
+// response goes out as chunks no larger than the negotiated size, and one over
+// the Hello's MaxMessageSize is aborted (backlog 824).
+TEST_F(TcpConnectionTest, ChunksResponsesToTheHelloLimits) {
+  auto peer = std::make_shared<StreamPeerState>();
+  peer->incoming.push_back(AsString(
+      EncodeHelloMessage({.protocol_version = 0,
+                          .receive_buffer_size = 8192,
+                          .send_buffer_size = 8192,
+                          .max_message_size = 30000,
+                          .max_chunk_count = 0,
+                          .endpoint_url = "opc.tcp://localhost:4840"})));
+  peer->incoming.push_back(AsString(NoneOpenFrame()));
+  peer->incoming.push_back(AsString(SecureMessageChunk('F', 2, 9, {'b'})));
+  peer->incoming.push_back(AsString(SecureMessageChunk('F', 3, 10, {'h'})));
+
+  RunPeer(peer,
+          [](std::vector<char> frame, SecureFrameContext)
+              -> opcua::Awaitable<std::optional<std::vector<char>>> {
+            // 'b'ig fits MaxMessageSize, 'h'uge does not.
+            co_return std::vector<char>(frame[0] == 'b' ? 20000 : 30001, 'x');
+          });
+
+  // Writes: Acknowledge, OPN response, then one write per response.
+  ASSERT_EQ(peer->writes.size(), 4u);
+  const std::string& big = peer->writes[2];
+  std::size_t offset = 0;
+  std::string chunk_types;
+  while (offset + 8 <= big.size()) {
+    std::uint32_t size = 0;
+    std::memcpy(&size, big.data() + offset + 4, sizeof(size));
+    EXPECT_LE(size, 8192u);
+    chunk_types.push_back(big[offset + 3]);
+    offset += size;
+  }
+  EXPECT_EQ(offset, big.size());
+  EXPECT_EQ(chunk_types, "CCF");
+
+  const std::string& huge = peer->writes[3];
+  ASSERT_GE(huge.size(), 4u);
+  EXPECT_EQ(huge.substr(0, 4), "MSGA");
 }
 
 TEST_F(TcpConnectionTest, AbortChunkDiscardsPartialSecureMessage) {

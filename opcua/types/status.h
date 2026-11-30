@@ -276,6 +276,20 @@ inline constexpr bool IsBad(StatusCode code) noexcept {
   return GetSeverity(code) >= StatusSeverity::Bad;
 }
 
+// The low 16 bits of a StatusCode (OPC UA Part 4 §7.38.1 General, Table 176
+// StatusCode bit assignments and Table 177 DataValue InfoBits,
+// https://reference.opcfoundation.org/Core/Part4/v105/docs/7.38.1).
+// `StatusCode` above holds only the high 16 bits, so a value that needs these
+// carries them beside it (DataValue::status_info_bits).
+//
+// InfoType = DataValue (bits 10:11 = 01): the info bits qualify a data value.
+inline constexpr std::uint16_t kStatusInfoTypeDataValue = 0x0400;
+// Overflow (bit 7 of the DataValue InfoBits): "not every detected change has
+// been returned since the Server's queue buffer for the MonitoredItem reached
+// its limit and had to purge out data". Only meaningful with
+// kStatusInfoTypeDataValue set.
+inline constexpr std::uint16_t kStatusInfoBitOverflow = 0x0080;
+
 // Wrapper around a full 32-bit OPC UA StatusCode, exposing its severity, limit
 // bits, and the base StatusCode value. OPC UA Part 4 §7.38 StatusCode,
 // https://reference.opcfoundation.org/Core/Part4/v105/docs/7.38

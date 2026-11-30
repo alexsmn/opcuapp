@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <variant>
@@ -261,6 +262,78 @@ TEST(ServerSessionTest, ReleasingContinuationPointReturnsNoData) {
 // A subscription that has never published starts its keep-alive clock at
 // creation, so the first Publish is a keep-alive rather than an immediate
 // empty answer, and SetPublishingMode(false) keeps it that way.
+// The Bad_Timeout StatusChangeNotification a Publish response carries, if it
+// is that and nothing else.
+std::optional<StatusCode> SingleStatusChange(const PublishResponse& response) {
+  if (response.notification_message.notification_data.size() != 1)
+    return std::nullopt;
+  const auto* status_change = std::get_if<StatusChangeNotification>(
+      &response.notification_message.notification_data[0]);
+  if (!status_change)
+    return std::nullopt;
+  return status_change->status;
+}
+
+// OPC UA Part 4 §5.14.1.1 Description, item 8: a subscription with no Publish
+// request available for lifetime_count publishing intervals is closed, its
+// items with it, and the next Publish reports it with a Bad_Timeout
+// StatusChangeNotification,
+// https://reference.opcfoundation.org/Core/Part4/v105/docs/5.14.1.1
+TEST(ServerSessionTest, ASubscriptionWithoutPublishRequestsTimesOut) {
+  SessionHarness harness{1601, ParseTime("2026-04-20 23:00:00")};
+  const auto item = harness.CreateSubscriptionWithItem(/*client_handle=*/5,
+                                                       /*node_id=*/701);
+  harness.PushDataChange(item, 1.0);
+
+  // Lifetime 60 x 100 ms with no Publish request.
+  harness.Advance(6000);
+  const auto expired = harness.session().Publish({});
+  EXPECT_EQ(expired.status.code(), StatusCode::Good);
+  EXPECT_EQ(expired.subscription_id, item.subscription_id);
+  EXPECT_EQ(SingleStatusChange(expired), StatusCode::Bad_Timeout);
+
+  // Closed: the queued value is gone with it, and the id is no longer valid.
+  EXPECT_FALSE(harness.session().HasSubscription(item.subscription_id));
+  EXPECT_EQ(harness.session()
+                .ModifySubscription({.subscription_id = item.subscription_id})
+                .status.code(),
+            StatusCode::Bad_SubscriptionIdInvalid);
+  EXPECT_EQ(harness.session().Publish({}).status.code(),
+            StatusCode::Bad_NoSubscription);
+}
+
+// Publish requests reset the lifetime counter: a client that keeps publishing
+// keeps its subscription, however long it runs.
+TEST(ServerSessionTest, PublishRequestsKeepASubscriptionAlive) {
+  SessionHarness harness{1602, ParseTime("2026-04-20 23:00:00")};
+  const auto item = harness.CreateSubscriptionWithItem(/*client_handle=*/6,
+                                                       /*node_id=*/702);
+  for (int i = 0; i < 20; ++i) {
+    harness.Advance(1000);
+    const auto response = harness.session().Publish({});
+    EXPECT_NE(SingleStatusChange(response), StatusCode::Bad_Timeout) << i;
+  }
+  EXPECT_TRUE(harness.session().HasSubscription(item.subscription_id));
+}
+
+// "Any Service call that uses the SubscriptionId ... resets the lifetime
+// counter of this Subscription" (§5.14.1.1 item 8).
+TEST(ServerSessionTest, AServiceCallNamingTheSubscriptionResetsItsLifetime) {
+  SessionHarness harness{1603, ParseTime("2026-04-20 23:00:00")};
+  const auto item = harness.CreateSubscriptionWithItem(/*client_handle=*/7,
+                                                       /*node_id=*/703);
+  harness.Advance(5000);
+  ASSERT_EQ(harness.session()
+                .SetPublishingMode({.publishing_enabled = true,
+                                    .subscription_ids = {item.subscription_id}})
+                .results.size(),
+            1u);
+  harness.Advance(5000);
+  const auto response = harness.session().Publish({});
+  EXPECT_NE(SingleStatusChange(response), StatusCode::Bad_Timeout);
+  EXPECT_TRUE(harness.session().HasSubscription(item.subscription_id));
+}
+
 TEST(ServerSessionTest, PrimesKeepAliveAndHonoursPublishingMode) {
   SessionHarness harness{1501, ParseTime("2026-04-20 22:00:00")};
 

@@ -205,7 +205,41 @@ class SecureChannel {
       std::shared_ptr<const SecureChannelServerConfig> config,
       std::uint32_t channel_id = 1);
 
+  // What the client said it can receive, from its Hello (OPC UA Part 6
+  // §7.1.2.3 Hello Message,
+  // https://reference.opcfoundation.org/Core/Part6/v105/docs/7.1.2.3). Zero in
+  // any field means "no limit", which is also the default: a channel that was
+  // never told sends every response as one chunk, as before chunking existed.
+  struct OutboundLimits {
+    // Largest MessageChunk the client accepts: the negotiated SendBufferSize
+    // of the Acknowledge, i.e. min(client ReceiveBufferSize, server
+    // SendBufferSize).
+    std::uint32_t max_chunk_size = 0;
+    // Largest response Message, counted on the unencrypted body.
+    std::uint32_t max_message_size = 0;
+    // Most chunks in one response Message.
+    std::uint32_t max_chunk_count = 0;
+  };
+
+  // Smallest chunk size honoured. A Hello whose ReceiveBufferSize is below it
+  // breaks Part 6 §7.1.2.3 ("Shall be at least 8192 bytes" for the RSA
+  // policies this channel offers); clamping keeps a body capacity above zero.
+  static constexpr std::uint32_t kMinChunkSize = 8192;
+
+  // Applies the client's receive limits to every later BuildServiceResponse.
+  void SetOutboundLimits(OutboundLimits limits) { outbound_limits_ = limits; }
+
   [[nodiscard]] Awaitable<Result> HandleFrame(std::vector<char> frame);
+  // Frames one service response for the wire. The result is every MessageChunk
+  // of the Message, concatenated, so one write keeps them sequential as OPC UA
+  // Part 6 §6.7.3 MessageChunks and error handling requires
+  // (https://reference.opcfoundation.org/Core/Part6/v105/docs/6.7.3): 'C'
+  // intermediate chunks, then the 'F' final one, each at most
+  // OutboundLimits::max_chunk_size bytes. A body over max_message_size, or one
+  // needing more than max_chunk_count chunks, is not sent at all: the result
+  // is a single 'A' abort chunk carrying Bad_ResponseTooLarge (Table 63), so
+  // the client fails that one request and keeps the SecureChannel. Empty only
+  // when securing a chunk failed.
   [[nodiscard]] std::vector<char> BuildServiceResponse(std::uint32_t request_id,
                                                        std::vector<char> body);
 
@@ -243,10 +277,23 @@ class SecureChannel {
       const crypto::PrivateKey& client_public_key,
       const ByteString& client_certificate_thumbprint,
       const ByteString& server_nonce);
-  // Symmetric SignAndEncrypt frame for an outbound MSG body.
+  // Symmetric SignAndEncrypt MSG chunk of type `chunk_type` ('C', 'F' or 'A')
+  // carrying `body`.
   [[nodiscard]] StatusOr<std::vector<char>> BuildSecureServiceResponse(
       std::uint32_t request_id,
-      const std::vector<char>& body);
+      std::span<const char> body,
+      char chunk_type);
+  // One MSG chunk under whichever security the channel has.
+  [[nodiscard]] StatusOr<std::vector<char>> BuildServiceChunk(
+      std::uint32_t request_id,
+      std::span<const char> body,
+      char chunk_type);
+  // Most body bytes one MSG chunk can carry under max_chunk_size, or nullopt
+  // when chunks are unbounded. Part 6 §6.7.2.5.1 gives MaxBodySize for the
+  // encrypted case.
+  [[nodiscard]] std::optional<std::size_t> MaxChunkBodySize() const;
+
+  OutboundLimits outbound_limits_;
 
   std::shared_ptr<const SecureChannelServerConfig> config_;
   std::uint32_t channel_id_;

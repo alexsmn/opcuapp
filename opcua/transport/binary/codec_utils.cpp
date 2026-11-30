@@ -472,7 +472,7 @@ void Encoder::Encode(const DataValue& value) {
   std::uint8_t mask = 0;
   if (!value.value.is_null())
     mask |= 0x01;
-  if (!IsGood(value.status_code))
+  if (value.has_status())
     mask |= 0x02;
   if (!value.source_timestamp.is_null())
     mask |= 0x04;
@@ -483,7 +483,7 @@ void Encoder::Encode(const DataValue& value) {
   if ((mask & 0x01) != 0)
     Encode(value.value);
   if ((mask & 0x02) != 0)
-    Encode(Status{value.status_code});
+    Encode(value.status());
   if ((mask & 0x04) != 0)
     Encode(value.source_timestamp);
   if ((mask & 0x08) != 0)
@@ -808,7 +808,7 @@ bool Decoder::Decode(DataValue& value) {
     Status status{StatusCode::Good};
     if (!Decode(status))
       return false;
-    value.status_code = status.code();
+    value.set_status(status);
   }
   if ((mask & 0x04) != 0 && !Decode(value.source_timestamp))
     return false;

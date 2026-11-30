@@ -48,7 +48,8 @@ ServerSubscription::ServerSubscription(
       create_subscription_{std::move(create_subscription)},
       trace_parent_{std::move(trace_parent)},
       session_context_{std::move(session_context)},
-      last_publish_time_{publish_cycle_start_time} {}
+      last_publish_time_{publish_cycle_start_time},
+      lifetime_reset_time_{publish_cycle_start_time} {}
 
 ServerSubscription::~ServerSubscription() {
   CloseBackingSubscription(StatusCode::Bad_NoCommunication);
@@ -196,7 +197,8 @@ ua::DeleteMonitoredItemsResponse ServerSubscription::DeleteMonitoredItems(
   for (auto monitored_item_id : request.monitored_item_ids) {
     const auto item_it = items_.find(monitored_item_id);
     if (item_it == items_.end()) {
-      response.results.push_back(Status{StatusCode::Bad_MonitoredItemIdInvalid});
+      response.results.push_back(
+          Status{StatusCode::Bad_MonitoredItemIdInvalid});
       continue;
     }
     // Forgetting the item here is not enough: the binding it holds on the
@@ -313,9 +315,9 @@ std::optional<PublishResponse> ServerSubscription::TryPublish(DateTime now) {
   const UInt32 limit = parameters_.max_notifications_per_publish;
   const std::size_t requested =
       limit == 0 ? pending_notifications_.size() : limit;
-  const std::size_t max_entries = std::min(
-      {requested, kMaxNotificationsPerPublishResponse,
-       pending_notifications_.size()});
+  const std::size_t max_entries =
+      std::min({requested, kMaxNotificationsPerPublishResponse,
+                pending_notifications_.size()});
 
   std::vector<NotificationData> notification_data;
   notification_data.reserve(max_entries);
@@ -342,11 +344,12 @@ std::optional<PublishResponse> ServerSubscription::TryPublish(DateTime now) {
   // this guard, which needs the cap raised above the bound. That relationship
   // is pinned by a static_assert in server_subscription_unittest.cpp
   // (RetransmissionQueueNeverEvictsToEmpty); if you raise the cap past the
-  // bound the build stops, and that is the signal to cover the oversized-message
-  // case rather than to delete this.
+  // bound the build stops, and that is the signal to cover the
+  // oversized-message case rather than to delete this.
   while (retransmit_queue_.size() > 1 &&
          retained_notifications_ > kMaxRetransmitQueueNotifications) {
-    retained_notifications_ -= retransmit_queue_.front().notification_data.size();
+    retained_notifications_ -=
+        retransmit_queue_.front().notification_data.size();
     retransmit_queue_.pop_front();
   }
   last_publish_time_ = now;
@@ -359,6 +362,46 @@ std::optional<PublishResponse> ServerSubscription::TryPublish(DateTime now) {
       .more_notifications = !pending_notifications_.empty(),
       .notification_message = std::move(notification_message),
       .available_sequence_numbers = AvailableSequenceNumbers()};
+}
+
+bool ServerSubscription::IsLifetimeExpired(DateTime now) const {
+  // OPC UA Part 4 §5.14.1.1 Description, item 8: the lifetime counter "counts
+  // the number of consecutive publishing cycles in which there have been no
+  // Publish requests available", and the Subscription is closed when it
+  // reaches the lifetime count,
+  // https://reference.opcfoundation.org/Core/Part4/v105/docs/5.14.1.1.
+  // Counted in time rather than ticks: nothing here runs a per-subscription
+  // timer, and the elapsed span since the last reset is the same count.
+  // Doubles, because lifetime count × interval overflows int64 milliseconds
+  // well inside the UInt32 range a client may ask for.
+  if (parameters_.lifetime_count == 0)
+    return false;
+  const double lifetime_ms =
+      static_cast<double>(PublishingInterval().InMilliseconds()) *
+      static_cast<double>(parameters_.lifetime_count);
+  const double elapsed_ms =
+      static_cast<double>((now - lifetime_reset_time_).InMilliseconds());
+  return elapsed_ms >= lifetime_ms;
+}
+
+PublishResponse ServerSubscription::MakeTimeoutNotification(DateTime now) {
+  // "Closing the Subscription causes its MonitoredItems to be deleted. In
+  // addition the Server shall issue a StatusChangeNotification
+  // notificationMessage with the status code Bad_Timeout" (§5.14.1.1 item 8;
+  // the type is §7.25.4 StatusChangeNotification parameter,
+  // https://reference.opcfoundation.org/Core/Part4/v105/docs/7.25.4). It takes
+  // the next sequence number like any NotificationMessage, and nothing is left
+  // to acknowledge or republish once the subscription is gone.
+  return PublishResponse{
+      .status = StatusCode::Good,
+      .subscription_id = subscription_id_,
+      .results = {},
+      .more_notifications = false,
+      .notification_message = {.sequence_number = next_sequence_number_++,
+                               .publish_time = now,
+                               .notification_data = {StatusChangeNotification{
+                                   .status = StatusCode::Bad_Timeout}}},
+      .available_sequence_numbers = {}};
 }
 
 RepublishResponse ServerSubscription::Republish(UInt32 sequence_number) const {
@@ -494,19 +537,20 @@ void ServerSubscription::RemoveBackingItem(MonitoredItemId backing_item_id) {
   // (DeleteMonitoredItems, ModifyMonitoredItems) answer synchronously, and the
   // response does not depend on the backing release having completed. The
   // state is captured by shared_ptr so the coroutine does not outlive it.
-  CoSpawn(executor_, [state = backing_subscription_state_,
-                      backing_item_id]() -> Awaitable<void> {
-    MonitoredItemSubscription* subscription = nullptr;
-    {
-      std::lock_guard lock{state->mutex};
-      if (state->closed || !state->subscription) {
-        co_return;
-      }
-      subscription = state->subscription.get();
-    }
-    const MonitoredItemId item_ids[] = {backing_item_id};
-    co_await subscription->RemoveItems(item_ids);
-  });
+  CoSpawn(executor_,
+          [state = backing_subscription_state_,
+           backing_item_id]() -> Awaitable<void> {
+            MonitoredItemSubscription* subscription = nullptr;
+            {
+              std::lock_guard lock{state->mutex};
+              if (state->closed || !state->subscription) {
+                co_return;
+              }
+              subscription = state->subscription.get();
+            }
+            const MonitoredItemId item_ids[] = {backing_item_id};
+            co_await subscription->RemoveItems(item_ids);
+          });
 }
 
 void ServerSubscription::CloseBackingSubscription(Status status) {
@@ -736,14 +780,39 @@ void ServerSubscription::EnforceQueueLimit(const Item& item) {
   if (indices.size() <= queue_size)
     return;
 
-  if (!item.parameters.discard_oldest) {
-    pending_notifications_.erase(pending_notifications_.begin() +
-                                 static_cast<std::ptrdiff_t>(indices.back()));
-    return;
-  }
-
+  // OPC UA Part 4 §5.13.1.5 Queue parameters,
+  // https://reference.opcfoundation.org/Core/Part4/v105/docs/5.13.1.5: "If
+  // discardOldest is TRUE, the oldest value gets deleted from the queue and
+  // the next value in the queue gets the flag set. If discardOldest is FALSE,
+  // the last value added to the queue gets replaced with the new value. The
+  // new value gets the flag set". The flag is the Overflow InfoBit, set only
+  // "if the size of the queue is larger than one" (Table 177 DataValue
+  // InfoBits, §7.38.1).
+  //
+  // discardOldest=FALSE used to drop the NEW value and keep the stale one, so
+  // a full queue froze on old data until the client drained it.
+  const std::size_t erased = item.parameters.discard_oldest
+                                 ? indices.front()
+                                 : indices[indices.size() - 2];
+  // Erasing shifts every later entry down by one.
+  const std::size_t flagged =
+      (item.parameters.discard_oldest ? indices[1] : indices.back()) - 1;
   pending_notifications_.erase(pending_notifications_.begin() +
-                               static_cast<std::ptrdiff_t>(indices.front()));
+                               static_cast<std::ptrdiff_t>(erased));
+  if (queue_size > 1)
+    SetOverflowBit(pending_notifications_[flagged].notification);
+}
+
+void ServerSubscription::SetOverflowBit(NotificationData& notification) {
+  // Only a data change carries a DataValue. An event item's overflow is an
+  // EventQueueOverflowEventType event instead (§5.13.1.5), not yet produced.
+  auto* data_change = std::get_if<DataChangeNotification>(&notification);
+  if (!data_change)
+    return;
+  for (auto& monitored_item : data_change->monitored_items) {
+    monitored_item.value.status_info_bits |=
+        kStatusInfoTypeDataValue | kStatusInfoBitOverflow;
+  }
 }
 
 }  // namespace opcua

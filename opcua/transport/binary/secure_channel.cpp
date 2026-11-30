@@ -3,6 +3,7 @@
 #include "opcua/types/date_time.h"
 #include "opcua/ua/ua_binary_codec.h"
 
+#include <algorithm>
 #include <cstring>
 #include <limits>
 #include <utility>
@@ -617,25 +618,107 @@ SecureChannel::Result SecureChannel::HandleSecureMessage(
   return Result{.service_payload = std::move(body), .request_id = request_id};
 }
 
-std::vector<char> SecureChannel::BuildServiceResponse(std::uint32_t request_id,
-                                                      std::vector<char> body) {
-  if (basic256_active_) {
-    auto framed = BuildSecureServiceResponse(request_id, body);
-    return framed.ok() ? std::move(*framed) : std::vector<char>{};
-  }
+std::optional<std::size_t> SecureChannel::MaxChunkBodySize() const {
+  if (outbound_limits_.max_chunk_size == 0)
+    return std::nullopt;
+  const std::size_t chunk_size =
+      std::max(outbound_limits_.max_chunk_size, kMinChunkSize);
+  // MessageHeader (8) + SecureChannelId (4) + TokenId (4).
+  constexpr std::size_t kHeaderSize = 16;
+  constexpr std::size_t kSequenceHeaderSize = 8;
+  if (!basic256_active_)
+    return chunk_size - kHeaderSize - kSequenceHeaderSize;
+  // OPC UA Part 6 §6.7.2.5.1 sizes the encrypted part as whole cipher blocks
+  // holding [SequenceHeader][Body][Padding][PaddingSize][Signature],
+  // https://reference.opcfoundation.org/Core/Part6/v105/docs/6.7.2.5.1. The
+  // spec's MaxBodySize formula subtracts the PaddingSize byte inside the
+  // floor and so leaves a body that still needs padding; taking the largest
+  // block-aligned cipher text and solving for the body with zero padding fills
+  // the chunk exactly, which is what "write MaxBodySize bytes with a
+  // PaddingSize of 0" asks for.
+  const std::size_t cipher_size =
+      (chunk_size - kHeaderSize) / kAesBlockSize * kAesBlockSize;
+  return cipher_size - kSequenceHeaderSize - 1 - kHmacSha256TagSize;
+}
+
+StatusOr<std::vector<char>> SecureChannel::BuildServiceChunk(
+    std::uint32_t request_id,
+    std::span<const char> body,
+    char chunk_type) {
+  if (basic256_active_)
+    return BuildSecureServiceResponse(request_id, body, chunk_type);
 
   SecureConversationMessage message{
       .frame_header = {.message_type = MessageType::SecureMessage,
-                       .chunk_type = 'F',
+                       .chunk_type = chunk_type,
                        .message_size = 0},
       .secure_channel_id = channel_id_,
       .symmetric_security_header =
           SymmetricSecurityHeader{.token_id = token_id_},
       .sequence_header = {.sequence_number = next_sequence_number_++,
                           .request_id = request_id},
-      .body = std::move(body),
+      .body = std::vector<char>{body.begin(), body.end()},
   };
-  return EncodeSecureConversationMessage(message);
+  return StatusOr<std::vector<char>>{EncodeSecureConversationMessage(message)};
+}
+
+std::vector<char> SecureChannel::BuildServiceResponse(std::uint32_t request_id,
+                                                      std::vector<char> body) {
+  // The response is cut into MessageChunks no larger than the client's
+  // ReceiveBufferSize (OPC UA Part 6 §7.1.2.3 Hello Message,
+  // https://reference.opcfoundation.org/Core/Part6/v105/docs/7.1.2.3;
+  // §6.7.2.5.1 "If the BytesToWrite is greater than MaxBodySize the sender
+  // shall write MaxBodySize bytes with a PaddingSize of 0. The remaining ...
+  // shall be sent in subsequent MessageChunks"). Until backlog 824 every
+  // response went out as one 'F' chunk whatever the client negotiated, which a
+  // strict third-party client with a 64 KiB buffer rejects.
+  const std::optional<std::size_t> max_body = MaxChunkBodySize();
+  const std::size_t chunk_count =
+      !max_body.has_value() || body.empty()
+          ? 1
+          : (body.size() + *max_body - 1) / *max_body;
+
+  // Over a client limit: abort instead (Part 6 §7.1.2.3, MaxMessageSize and
+  // MaxChunkCount, both "Bad_ResponseTooLarge"; §6.7.3 and Table 63 for the
+  // abort chunk). Nothing has been sent yet, and §7.1.2.3 would allow an ERR
+  // Message there too, but ERR ends the whole connection -- every session and
+  // request on it -- where an abort fails this one request and "shall not
+  // close the SecureChannel".
+  const bool too_large = (outbound_limits_.max_message_size != 0 &&
+                          body.size() > outbound_limits_.max_message_size) ||
+                         (outbound_limits_.max_chunk_count != 0 &&
+                          chunk_count > outbound_limits_.max_chunk_count);
+  if (too_large) {
+    std::vector<char> abort_body;
+    Encoder encoder{abort_body};
+    encoder.Encode(static_cast<std::uint32_t>(
+        Status{StatusCode::Bad_ResponseTooLarge}.full_code()));
+    encoder.Encode(std::string_view{
+        "Response exceeds the client's MaxMessageSize or MaxChunkCount"});
+    auto chunk = BuildServiceChunk(request_id, abort_body, 'A');
+    return chunk.ok() ? std::move(*chunk) : std::vector<char>{};
+  }
+
+  if (chunk_count == 1) {
+    auto chunk = BuildServiceChunk(request_id, body, 'F');
+    return chunk.ok() ? std::move(*chunk) : std::vector<char>{};
+  }
+
+  std::vector<char> frames;
+  for (std::size_t i = 0; i < chunk_count; ++i) {
+    const std::size_t offset = i * *max_body;
+    const std::size_t size = std::min(*max_body, body.size() - offset);
+    const bool last = i + 1 == chunk_count;
+    auto chunk = BuildServiceChunk(
+        request_id, std::span<const char>{body.data() + offset, size},
+        last ? 'F' : 'C');
+    // Securing a chunk failed part way: nothing has been written yet, so
+    // sending nothing is still possible and leaves no half Message behind.
+    if (!chunk.ok())
+      return {};
+    frames.insert(frames.end(), chunk->begin(), chunk->end());
+  }
+  return frames;
 }
 
 std::vector<char> SecureChannel::BuildOpenResponse(
@@ -779,7 +862,8 @@ StatusOr<std::vector<char>> SecureChannel::BuildSecureOpenResponse(
 
 StatusOr<std::vector<char>> SecureChannel::BuildSecureServiceResponse(
     std::uint32_t request_id,
-    const std::vector<char>& body) {
+    std::span<const char> body,
+    char chunk_type) {
   // Plaintext: [seq header][body][padding][PaddingSize], padded so the whole
   // (payload + 1 + 32-byte HMAC tag) is a multiple of the AES block size.
   std::vector<char> plaintext_payload;
@@ -809,9 +893,10 @@ StatusOr<std::vector<char>> SecureChannel::BuildSecureServiceResponse(
   const crypto::DerivedKeys& outbound_keys =
       use_previous ? previous_outbound_keys_ : outbound_keys_;
 
-  // 16-byte header: "MSGF" + size + channel id + token id.
+  // 16-byte header: "MSG" + chunk type + size + channel id + token id.
   std::vector<char> header_portion;
-  header_portion.insert(header_portion.end(), {'M', 'S', 'G', 'F', 0, 0, 0, 0});
+  header_portion.insert(header_portion.end(),
+                        {'M', 'S', 'G', chunk_type, 0, 0, 0, 0});
   {
     Encoder enc{header_portion};
     enc.Encode(channel_id_);

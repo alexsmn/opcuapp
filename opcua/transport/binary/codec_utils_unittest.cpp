@@ -684,6 +684,32 @@ TEST(CodecUtilsTest, RoundTripsDataValueAndNestedVariant) {
   EXPECT_TRUE(decoder.consumed());
 }
 
+// The low half of a DataValue's StatusCode (InfoType and InfoBits, OPC UA Part
+// 4 §7.38.1 General, Table 177 DataValue InfoBits,
+// https://reference.opcfoundation.org/Core/Part4/v105/docs/7.38.1) goes on the
+// wire and comes back. A Good code with info bits still sets the StatusCode
+// mask bit, or the Overflow flag of a Good value would be lost.
+TEST(CodecUtilsTest, RoundTripsDataValueStatusInfoBits) {
+  DataValue value;
+  value.value = opcua::Variant{opcua::Int32{3}};
+  value.status_info_bits = kStatusInfoTypeDataValue | kStatusInfoBitOverflow;
+
+  std::vector<char> bytes;
+  Encoder encoder{bytes};
+  encoder.Encode(value);
+  ASSERT_FALSE(bytes.empty());
+  EXPECT_NE(bytes[0] & 0x02, 0) << "StatusCode mask bit";
+
+  Decoder decoder{bytes};
+  DataValue decoded;
+  ASSERT_TRUE(decoder.Decode(decoded));
+  EXPECT_EQ(decoded.status_code, StatusCode::Good);
+  EXPECT_EQ(decoded.status_info_bits,
+            kStatusInfoTypeDataValue | kStatusInfoBitOverflow);
+  EXPECT_EQ(decoded.status().full_code(), 0x0480u);
+  EXPECT_TRUE(decoder.consumed());
+}
+
 // A peer may send sub-100ns timestamps that opcuapp cannot represent. Dropping
 // the extra fields keeps the rest of the frame parseable; rejecting the whole
 // DataValue would desynchronise the stream.

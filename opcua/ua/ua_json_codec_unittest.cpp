@@ -106,6 +106,22 @@ TEST(UaJsonCodecTest, InlinesTheVariantInsideADataValue) {
   EXPECT_EQ(decoded.source_timestamp, data_value.source_timestamp);
 }
 
+// The DataValue StatusCode keeps its InfoBits through the JSON encoding too.
+TEST(UaJsonCodecTest, KeepsDataValueStatusInfoBits) {
+  DataValue data_value;
+  data_value.value = Variant{Int32{1}};
+  data_value.status_code = StatusCode::Uncertain;
+  data_value.status_info_bits =
+      kStatusInfoTypeDataValue | kStatusInfoBitOverflow;
+
+  const object json = json::Encode(data_value).as_object();
+  DataValue decoded;
+  json::Decode(json, decoded);
+  EXPECT_EQ(decoded.status_code, StatusCode::Uncertain);
+  EXPECT_EQ(decoded.status_info_bits,
+            kStatusInfoTypeDataValue | kStatusInfoBitOverflow);
+}
+
 // StatusCode is an object with a numeric Code, not a bare number (Part 6
 // §5.4.2.12). A decoder still accepts the bare number for tolerance.
 TEST(UaJsonCodecTest, EncodesStatusCodeAsAnObject) {
@@ -235,8 +251,8 @@ TEST(UaJsonCodecTest, JsonExtensionObjectRejectsMismatches) {
   operand.index = 7;
 
   LiteralOperand wrong_type;
-  EXPECT_FALSE(FromJsonExtensionObject(ToJsonExtensionObject(operand),
-                                       wrong_type));
+  EXPECT_FALSE(
+      FromJsonExtensionObject(ToJsonExtensionObject(operand), wrong_type));
 
   const ExtensionObject malformed{
       ExpandedNodeId{NodeId{ElementOperand::kJsonEncodingId}},

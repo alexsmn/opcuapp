@@ -631,5 +631,171 @@ TEST(SecureChannelTest, DecodeCloseRequestRejectsWrongExtensionTypeId) {
   EXPECT_FALSE(DecodeCloseSecureChannelRequestBody(body).has_value());
 }
 
+// Opens a SecurityPolicy=None channel so BuildServiceResponse can be driven.
+void OpenNoneChannel(SecureChannel& channel) {
+  const auto open_frame = EncodeSecureConversationMessage(
+      {.frame_header = {.message_type = MessageType::SecureOpen,
+                        .chunk_type = 'F',
+                        .message_size = 0},
+       .secure_channel_id = 0,
+       .asymmetric_security_header =
+           AsymmetricSecurityHeader{
+               .security_policy_uri = std::string{kSecurityPolicyNone},
+               .sender_certificate = {},
+               .receiver_certificate_thumbprint = {},
+           },
+       .sequence_header = {.sequence_number = 1, .request_id = 4},
+       .body = EncodeOpenRequestBody(44)});
+  ASSERT_TRUE(opcua::WaitAwaitable(executor_, channel.HandleFrame(open_frame))
+                  .outbound_frame.has_value());
+}
+
+// Splits a concatenation of MessageChunks back into decoded chunks.
+std::vector<SecureConversationMessage> SplitChunks(
+    const std::vector<char>& bytes) {
+  std::vector<SecureConversationMessage> chunks;
+  std::size_t offset = 0;
+  while (offset + 8 <= bytes.size()) {
+    std::uint32_t size = 0;
+    std::memcpy(&size, bytes.data() + offset + 4, sizeof(size));
+    if (size < 8 || offset + size > bytes.size())
+      break;
+    const std::vector<char> frame{
+        bytes.begin() + static_cast<std::ptrdiff_t>(offset),
+        bytes.begin() + static_cast<std::ptrdiff_t>(offset + size)};
+    auto message = DecodeSecureConversationMessage(frame);
+    if (!message.has_value())
+      break;
+    chunks.push_back(std::move(*message));
+    offset += size;
+  }
+  EXPECT_EQ(offset, bytes.size()) << "trailing bytes after the last chunk";
+  return chunks;
+}
+
+std::vector<char> PatternBody(std::size_t size) {
+  std::vector<char> body(size);
+  for (std::size_t i = 0; i < size; ++i)
+    body[i] = static_cast<char>(i * 31 + 7);
+  return body;
+}
+
+// OPC UA Part 6 §6.7.2.5.1 / §7.1.2.3: a response larger than the client's
+// ReceiveBufferSize goes out as 'C' chunks and a final 'F', none larger than
+// that size, with consecutive sequence numbers and one request id, and the
+// bodies concatenate back to the response (backlog 824).
+TEST(SecureChannelTest, SplitsAResponseIntoChunksTheClientCanReceive) {
+  SecureChannel channel{7};
+  OpenNoneChannel(channel);
+  channel.SetOutboundLimits({.max_chunk_size = 8192});
+
+  const auto body = PatternBody(20000);
+  const auto bytes = channel.BuildServiceResponse(9, body);
+  const auto chunks = SplitChunks(bytes);
+
+  ASSERT_EQ(chunks.size(), 3u);
+  EXPECT_EQ(chunks[0].frame_header.chunk_type, 'C');
+  EXPECT_EQ(chunks[1].frame_header.chunk_type, 'C');
+  EXPECT_EQ(chunks[2].frame_header.chunk_type, 'F');
+  std::vector<char> reassembled;
+  for (std::size_t i = 0; i < chunks.size(); ++i) {
+    EXPECT_LE(chunks[i].frame_header.message_size, 8192u);
+    EXPECT_EQ(chunks[i].sequence_header.request_id, 9u);
+    EXPECT_EQ(chunks[i].sequence_header.sequence_number,
+              chunks[0].sequence_header.sequence_number + i);
+    reassembled.insert(reassembled.end(), chunks[i].body.begin(),
+                       chunks[i].body.end());
+  }
+  // The intermediate chunks are filled to the limit.
+  EXPECT_EQ(chunks[0].frame_header.message_size, 8192u);
+  EXPECT_EQ(reassembled, body);
+}
+
+TEST(SecureChannelTest, AResponseThatFitsIsOneFinalChunk) {
+  SecureChannel channel{7};
+  OpenNoneChannel(channel);
+  channel.SetOutboundLimits({.max_chunk_size = 8192});
+
+  const auto body = PatternBody(8192 - 24);
+  const auto chunks = SplitChunks(channel.BuildServiceResponse(9, body));
+  ASSERT_EQ(chunks.size(), 1u);
+  EXPECT_EQ(chunks[0].frame_header.chunk_type, 'F');
+  EXPECT_EQ(chunks[0].frame_header.message_size, 8192u);
+  EXPECT_EQ(chunks[0].body, body);
+}
+
+// A Hello below the 8192-byte minimum of Part 6 §7.1.2.3 is clamped, so the
+// body capacity can never reach zero.
+TEST(SecureChannelTest, ATinyReceiveBufferIsClampedToTheMinimumChunk) {
+  SecureChannel channel{7};
+  OpenNoneChannel(channel);
+  channel.SetOutboundLimits({.max_chunk_size = 16});
+
+  const auto chunks =
+      SplitChunks(channel.BuildServiceResponse(9, PatternBody(10000)));
+  ASSERT_EQ(chunks.size(), 2u);
+  EXPECT_EQ(chunks[0].frame_header.message_size, SecureChannel::kMinChunkSize);
+}
+
+// Status a single abort chunk carries (Part 6 §6.7.3, Table 63).
+std::uint32_t AbortError(const SecureConversationMessage& chunk) {
+  std::uint32_t error = 0;
+  EXPECT_GE(chunk.body.size(), sizeof(error));
+  if (chunk.body.size() >= sizeof(error))
+    std::memcpy(&error, chunk.body.data(), sizeof(error));
+  return error;
+}
+
+// Part 6 §7.1.2.3 MaxMessageSize: a response over the client's limit is
+// replaced by one 'A' abort chunk carrying Bad_ResponseTooLarge, and nothing
+// of the response is sent.
+TEST(SecureChannelTest, AResponseOverMaxMessageSizeIsAborted) {
+  SecureChannel channel{7};
+  OpenNoneChannel(channel);
+  channel.SetOutboundLimits(
+      {.max_chunk_size = 8192, .max_message_size = 10000});
+
+  const auto chunks =
+      SplitChunks(channel.BuildServiceResponse(9, PatternBody(10001)));
+  ASSERT_EQ(chunks.size(), 1u);
+  EXPECT_EQ(chunks[0].frame_header.chunk_type, 'A');
+  EXPECT_EQ(chunks[0].sequence_header.request_id, 9u);
+  EXPECT_EQ(AbortError(chunks[0]),
+            Status{StatusCode::Bad_ResponseTooLarge}.full_code());
+
+  // A body exactly at the limit is still sent.
+  const auto fits =
+      SplitChunks(channel.BuildServiceResponse(10, PatternBody(10000)));
+  ASSERT_EQ(fits.size(), 2u);
+  EXPECT_EQ(fits.back().frame_header.chunk_type, 'F');
+}
+
+// Part 6 §7.1.2.3 MaxChunkCount.
+TEST(SecureChannelTest, AResponseNeedingTooManyChunksIsAborted) {
+  SecureChannel channel{7};
+  OpenNoneChannel(channel);
+  channel.SetOutboundLimits({.max_chunk_size = 8192, .max_chunk_count = 2});
+
+  const auto chunks =
+      SplitChunks(channel.BuildServiceResponse(9, PatternBody(20000)));
+  ASSERT_EQ(chunks.size(), 1u);
+  EXPECT_EQ(chunks[0].frame_header.chunk_type, 'A');
+  EXPECT_EQ(AbortError(chunks[0]),
+            Status{StatusCode::Bad_ResponseTooLarge}.full_code());
+}
+
+// Without limits (no Hello applied) a response stays one chunk, whatever its
+// size: what every channel did before chunking.
+TEST(SecureChannelTest, WithoutLimitsAResponseIsOneChunk) {
+  SecureChannel channel{7};
+  OpenNoneChannel(channel);
+
+  const auto body = PatternBody(100000);
+  const auto chunks = SplitChunks(channel.BuildServiceResponse(9, body));
+  ASSERT_EQ(chunks.size(), 1u);
+  EXPECT_EQ(chunks[0].frame_header.chunk_type, 'F');
+  EXPECT_EQ(chunks[0].body, body);
+}
+
 }  // namespace
 }  // namespace opcua::binary
