@@ -138,6 +138,19 @@ constexpr NumericId AcknowledgeableConditionType = 2881;
 // verified 2026-11-23).
 constexpr NumericId AlarmConditionType = 2915;
 
+// ConditionType's refresh Methods and the events that bracket or request a
+// refresh: OPC UA Part 9 §5.5.7 ConditionRefresh Method, §5.5.8
+// ConditionRefresh2 Method, §5.11.2 RefreshStartEventType, §5.11.3
+// RefreshEndEventType and §5.11.4 RefreshRequiredEventType,
+// https://reference.opcfoundation.org/Core/Part9/v105/docs/5.5.7 (NodeIds:
+// https://raw.githubusercontent.com/OPCFoundation/UA-Nodeset/latest/Schema/NodeIds.csv,
+// verified 2026-12-20).
+constexpr NumericId ConditionType_ConditionRefresh = 3875;
+constexpr NumericId ConditionType_ConditionRefresh2 = 12912;
+constexpr NumericId RefreshStartEventType = 2787;
+constexpr NumericId RefreshEndEventType = 2788;
+constexpr NumericId RefreshRequiredEventType = 2789;
+
 // Standard AggregateFunction NodeIds: the aggregate functions used by
 // historical-access and aggregate reads. OPC UA Part 13 Aggregates,
 // https://reference.opcfoundation.org/Core/Part13/v105/docs/ (NodeIds: Part 6

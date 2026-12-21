@@ -1,5 +1,6 @@
 #include "opcua/session/server_subscription.h"
 
+#include "opcua/events/event_filter.h"
 #include "opcua/services/service_context.h"
 
 #include <algorithm>
@@ -887,6 +888,70 @@ std::optional<ReadValueId> ServerSubscription::FindMonitoredNode(
   if (item_it == items_.end())
     return std::nullopt;
   return item_it->second->item_to_monitor;
+}
+
+std::vector<MonitoredItemId> ServerSubscription::EventItemIds() const {
+  std::vector<MonitoredItemId> ids;
+  for (const auto& [id, item] : items_) {
+    if (IsAttributeEventNotifier(item->item_to_monitor.attribute_id))
+      ids.push_back(id);
+  }
+  std::ranges::sort(ids);
+  return ids;
+}
+
+std::optional<ServerSubscription::EventItemView>
+ServerSubscription::FindEventItem(MonitoredItemId monitored_item_id) const {
+  const auto item_it = items_.find(monitored_item_id);
+  if (item_it == items_.end() ||
+      !IsAttributeEventNotifier(item_it->second->item_to_monitor.attribute_id))
+    return std::nullopt;
+  return EventItemView{.item_to_monitor = item_it->second->item_to_monitor,
+                       .filter = item_it->second->parameters.filter};
+}
+
+namespace {
+
+// The select clauses of an event item's filter, as field paths; the default
+// BaseEventType fields when it names none. The same reading the backing
+// subscription's projection makes of the same filter.
+std::vector<std::vector<std::string>> EventItemFieldPaths(
+    const std::optional<MonitoringFilter>& filter) {
+  const auto* raw_filter =
+      filter ? std::get_if<boost::json::value>(&*filter) : nullptr;
+  if (!raw_filter)
+    return NormalizeEventFieldPaths({});
+  return ParseEventFilterFieldPaths(*raw_filter);
+}
+
+}  // namespace
+
+bool ServerSubscription::QueueConditionRefresh(
+    MonitoredItemId monitored_item_id,
+    const Event& start,
+    std::span<const Event> conditions,
+    const Event& end) {
+  const auto item_it = items_.find(monitored_item_id);
+  if (item_it == items_.end() ||
+      !IsAttributeEventNotifier(item_it->second->item_to_monitor.attribute_id))
+    return false;
+  Item& item = *item_it->second;
+  const auto field_paths = EventItemFieldPaths(item.parameters.filter);
+  QueueEventFields(item, ProjectEventFields(field_paths, std::any{start}));
+  for (const Event& condition : conditions)
+    QueueEventFields(item,
+                     ProjectEventFields(field_paths, std::any{condition}));
+  QueueEventFields(item, ProjectEventFields(field_paths, std::any{end}));
+  return true;
+}
+
+void ServerSubscription::QueueToEveryEventItem(const Event& event) {
+  for (const MonitoredItemId id : EventItemIds()) {
+    Item& item = *items_.at(id);
+    QueueEventFields(
+        item, ProjectEventFields(EventItemFieldPaths(item.parameters.filter),
+                                 std::any{event}));
+  }
 }
 
 void ServerSubscription::QueueDataChange(Item& item,

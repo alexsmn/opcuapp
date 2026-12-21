@@ -5,6 +5,7 @@
 #include "opcua/services/service_message.h"
 
 #include "opcua/monitored/monitored_item.h"
+#include "opcua/services/condition_refresh.h"
 #include "opcua/services/method_types.h"
 #include "opcua/types/co_result.h"
 #include "opcua/types/status_or.h"
@@ -86,6 +87,10 @@ struct ServiceCallbacks {
   AddReferencesCallback add_references;
   DeleteReferencesCallback delete_references;
   CreateSubscriptionCallback create_subscription;
+  // Optional: the retained Conditions the runtime answers ConditionRefresh and
+  // ConditionRefresh2 from (see ConditionRefreshSource). Null, or disabled,
+  // sends those Calls to `call` like any other method.
+  std::shared_ptr<ConditionRefreshSource> condition_refresh;
 };
 
 }  // namespace opcua

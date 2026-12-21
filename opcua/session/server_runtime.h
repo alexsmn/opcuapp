@@ -163,6 +163,33 @@ class ServerRuntime {
   [[nodiscard]] ResponseBody HandleRegisterServer2(
       const ConnectionState& connection,
       const RegisterServer2Request& request) const;
+  // A Call. ConditionType's ConditionRefresh and ConditionRefresh2 are
+  // answered here when `callbacks_.condition_refresh` is enabled, since they
+  // act on the caller's own subscriptions; every other method goes to the
+  // Call callback as before, in one request, and the results keep the
+  // request's order.
+  [[nodiscard]] Awaitable<ResponseBody> HandleCall(
+      const ConnectionState& connection,
+      ua::CallRequest request,
+      const std::string& trace_parent,
+      const NodeId& on_behalf_of);
+  // One ConditionRefresh (`method.method_id` i=3875) or ConditionRefresh2
+  // (i=12912) for the session attached to `connection`: OPC UA Part 9 §5.5.7
+  // ConditionRefresh Method,
+  // https://reference.opcfoundation.org/Core/Part9/v105/docs/5.5.7, and §5.5.8
+  // ConditionRefresh2 Method,
+  // https://reference.opcfoundation.org/Core/Part9/v105/docs/5.5.8.
+  [[nodiscard]] Awaitable<ua::CallMethodResult> HandleConditionRefresh(
+      const ConnectionState& connection,
+      ua::CallMethodRequest method);
+  // Queues a RefreshRequiredEvent into every event item of every session (OPC
+  // UA Part 9 §4.5 Condition state synchronization,
+  // https://reference.opcfoundation.org/Core/Part9/v105/docs/4.5).
+  void QueueRefreshRequired();
+  // A refresh bracket or RefreshRequired event of type `event_type_id`, raised
+  // by the Server object, with an EventId of its own.
+  [[nodiscard]] Event MakeRefreshEvent(NumericId event_type_id,
+                                       std::u16string message);
   [[nodiscard]] Awaitable<ServiceResponse> HandleServiceRequest(
       const ServerSession& session,
       ServiceRequest request,
@@ -225,6 +252,13 @@ class ServerRuntime {
   std::function<Status(const RegisteredServer&, const RegisterServerContext&)>
       register_server_;
   std::function<std::vector<RegisteredServer>()> registered_servers_;
+  // Counter mixed into the EventIds MakeRefreshEvent issues.
+  UInt64 refresh_event_serial_ = 0;
+  // Expires with this runtime, so a RefreshRequired posted to the executor
+  // before destruction does not run after it.
+  std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
+  // Keeps `callbacks_.condition_refresh`'s RefreshRequired handler installed.
+  std::shared_ptr<void> refresh_required_subscription_;
 };
 
 }  // namespace opcua

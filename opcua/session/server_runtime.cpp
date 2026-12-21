@@ -3,8 +3,11 @@
 #include "opcua/base/any_executor.h"
 #include "opcua/base/async_completion.h"
 #include "opcua/base/boost_log.h"
+#include "opcua/events/event.h"
 #include "opcua/types/standard_node_ids.h"
 #include "opcua/ua/ua_extension_object_any.h"
+
+#include <boost/asio/post.hpp>
 
 #include <algorithm>
 #include <cassert>
@@ -304,9 +307,22 @@ ServerRuntime::ServerRuntime(ServerRuntimeContext&& context)
       [this](const NodeId& authentication_token) {
         ForgetSession(authentication_token);
       });
+  if (callbacks_.condition_refresh) {
+    // The source may call from any thread; the sessions are this executor's.
+    refresh_required_subscription_ =
+        callbacks_.condition_refresh->SubscribeRefreshRequired(
+            [this, executor = executor_, alive = std::weak_ptr<bool>{alive_}] {
+              boost::asio::post(executor, [this, alive] {
+                if (alive.lock())
+                  QueueRefreshRequired();
+              });
+            });
+  }
 }
 
 ServerRuntime::~ServerRuntime() {
+  refresh_required_subscription_.reset();
+  alive_.reset();
   // The manager outlives this runtime (it is constructed first and destroyed
   // last), so the callback above must not survive it.
   session_manager_.SetSessionRemovedCallback(nullptr);
@@ -331,6 +347,240 @@ Awaitable<ServiceResponse> ServerRuntime::HandleServiceRequest(
                             .service_context = std::move(service_context),
                             .operation_limits = operation_limits_}};
   co_return co_await handler.Handle(std::move(request));
+}
+
+namespace {
+
+// Whether `method` is one of ConditionType's refresh Methods.
+bool IsConditionRefreshMethod(const NodeId& method_id) {
+  return method_id == NodeId{id::ConditionType_ConditionRefresh} ||
+         method_id == NodeId{id::ConditionType_ConditionRefresh2};
+}
+
+// An IntegerId argument (OPC UA Part 4 §7.19 IntegerId, a UInt32,
+// https://reference.opcfoundation.org/Core/Part4/v105/docs/7.19); nullopt for
+// any other type.
+std::optional<UInt32> IntegerIdArgument(const Variant& argument) {
+  if (const auto* value = argument.get_if<UInt32>())
+    return *value;
+  return std::nullopt;
+}
+
+ua::CallMethodResult CallMethodStatus(StatusCode status) {
+  return ua::CallMethodResult{.status_code = Status{status}};
+}
+
+}  // namespace
+
+Event ServerRuntime::MakeRefreshEvent(NumericId event_type_id,
+                                      std::u16string message) {
+  const DateTime now = now_();
+  Event event;
+  event.event_type_id = NodeId{event_type_id};
+  // Never zero (OPC UA Part 5 §6.4.2 BaseEventType,
+  // https://reference.opcfoundation.org/Core/Part5/v105/docs/6.4.2), and far
+  // above the small serials an application's event-id generator issues.
+  event.event_id = (static_cast<UInt64>(now.ToInternalValue()) << 12) |
+                   (++refresh_event_serial_ & 0xfff);
+  event.time = now;
+  event.receive_time = now;
+  event.severity = kSeverityMin;
+  event.source_node_id = NodeId{id::Server};
+  event.source_name = "Server";
+  event.message = LocalizedText{std::move(message)};
+  return event;
+}
+
+void ServerRuntime::QueueRefreshRequired() {
+  if (sessions_.empty())
+    return;
+  // One event for all, like the brackets of one ConditionRefresh.
+  const Event event = MakeRefreshEvent(
+      id::RefreshRequiredEventType,
+      u"Condition state may be out of date; a ConditionRefresh is required");
+  for (auto& [_, session] : sessions_)
+    session->QueueToEveryEventItem(event);
+}
+
+Awaitable<ResponseBody> ServerRuntime::HandleCall(
+    const ConnectionState& connection,
+    ua::CallRequest request,
+    const std::string& trace_parent,
+    const NodeId& on_behalf_of) {
+  auto* session = FindAttachedSession(connection);
+  if (!session)
+    co_return SessionMissingResponse<ResponseBody>();
+  const bool answers_refresh =
+      callbacks_.condition_refresh &&
+      callbacks_.condition_refresh->IsEnabled() &&
+      std::ranges::any_of(request.methods_to_call,
+                          [](const ua::CallMethodRequest& method) {
+                            return IsConditionRefreshMethod(method.method_id);
+                          });
+  if (!answers_refresh) {
+    auto response = co_await HandleServiceRequest(
+        *session, ServiceRequest{std::move(request)}, trace_parent,
+        on_behalf_of);
+    co_return std::visit(
+        [](auto&& typed_response) -> ResponseBody {
+          return ResponseBody{std::move(typed_response)};
+        },
+        std::move(response));
+  }
+
+  // The operation count is the whole request's, as ServiceHandler counts it.
+  const std::size_t count = request.methods_to_call.size();
+  if (count > operation_limits_.max_nodes_per_method_call) {
+    co_return ResponseBody{ua::CallResponse{
+        .response_header = {.service_result =
+                                Status{StatusCode::Bad_TooManyOperations}}}};
+  }
+
+  std::vector<std::optional<ua::CallMethodResult>> results(count);
+  ua::CallRequest forwarded{.request_header = request.request_header};
+  std::vector<std::size_t> forwarded_index;
+  for (std::size_t i = 0; i < count; ++i) {
+    ua::CallMethodRequest& method = request.methods_to_call[i];
+    if (IsConditionRefreshMethod(method.method_id)) {
+      results[i] =
+          co_await HandleConditionRefresh(connection, std::move(method));
+    } else {
+      forwarded_index.push_back(i);
+      forwarded.methods_to_call.push_back(std::move(method));
+    }
+  }
+
+  if (!forwarded_index.empty()) {
+    // The session may have gone while a refresh awaited its Conditions.
+    session = FindAttachedSession(connection);
+    if (!session)
+      co_return SessionMissingResponse<ResponseBody>();
+    auto response = co_await HandleServiceRequest(
+        *session, ServiceRequest{std::move(forwarded)}, trace_parent,
+        on_behalf_of);
+    const auto* call_response = std::get_if<ua::CallResponse>(&response);
+    for (std::size_t j = 0; j < forwarded_index.size(); ++j) {
+      if (call_response && j < call_response->results.size()) {
+        results[forwarded_index[j]] = call_response->results[j];
+      } else {
+        results[forwarded_index[j]] = ua::CallMethodResult{
+            .status_code = call_response
+                               ? call_response->response_header.service_result
+                               : Status{StatusCode::Bad_InternalError}};
+      }
+    }
+  }
+
+  ua::CallResponse response;
+  response.results.reserve(count);
+  for (auto& result : results)
+    response.results.push_back(std::move(*result));
+  co_return ResponseBody{std::move(response)};
+}
+
+Awaitable<ua::CallMethodResult> ServerRuntime::HandleConditionRefresh(
+    const ConnectionState& connection,
+    ua::CallMethodRequest method) {
+  // "the ObjectId shall be the well-known NodeId of the ConditionType
+  // ObjectType" (Part 9 §5.5.7). Any other object has no such Method, which
+  // is what Bad_MethodInvalid says: "The method id does not refer to a Method
+  // for the specified Object" (OPC UA Part 4 §5.12.2.4 StatusCodes, Table 61,
+  // https://reference.opcfoundation.org/Core/Part4/v105/docs/5.12.2.4), as are
+  // the argument-count and argument-type codes below.
+  if (method.object_id != NodeId{id::ConditionType})
+    co_return CallMethodStatus(StatusCode::Bad_MethodInvalid);
+
+  const bool per_item =
+      method.method_id == NodeId{id::ConditionType_ConditionRefresh2};
+  const std::size_t expected_arguments = per_item ? 2 : 1;
+  if (method.input_arguments.size() < expected_arguments)
+    co_return CallMethodStatus(StatusCode::Bad_ArgumentsMissing);
+  if (method.input_arguments.size() > expected_arguments)
+    co_return CallMethodStatus(StatusCode::Bad_TooManyArguments);
+  std::vector<std::optional<UInt32>> ids;
+  for (const Variant& argument : method.input_arguments)
+    ids.push_back(IntegerIdArgument(argument));
+  if (std::ranges::any_of(ids, [](const auto& id) { return !id; })) {
+    ua::CallMethodResult result =
+        CallMethodStatus(StatusCode::Bad_InvalidArgument);
+    for (const auto& id : ids) {
+      result.input_argument_results.push_back(
+          Status{id ? StatusCode::Good : StatusCode::Bad_TypeMismatch});
+    }
+    co_return result;
+  }
+  const SubscriptionId subscription_id = *ids[0];
+
+  // "The Server shall verify that the SubscriptionId provided is part of the
+  // Session that is invoking the Method": an unknown id is
+  // Bad_SubscriptionIdInvalid, another session's Bad_UserAccessDenied ("The
+  // Method was not called in the context of the Session that owns the
+  // Subscription", Part 9 §5.5.7 Table 19 and §5.5.8 Table 22).
+  const auto owner = subscription_owners_.find(subscription_id);
+  if (owner == subscription_owners_.end())
+    co_return CallMethodStatus(StatusCode::Bad_SubscriptionIdInvalid);
+  if (!connection.authentication_token.has_value() ||
+      owner->second != *connection.authentication_token) {
+    co_return CallMethodStatus(StatusCode::Bad_UserAccessDenied);
+  }
+  ServerSession* session = FindAttachedSession(connection);
+  ServerSubscription* subscription =
+      session ? session->UseSubscriptionForCall(subscription_id) : nullptr;
+  if (!subscription)
+    co_return CallMethodStatus(StatusCode::Bad_SubscriptionIdInvalid);
+
+  std::vector<MonitoredItemId> item_ids;
+  if (per_item) {
+    // "The MonitoredItemId shall be in the provided Subscription" (§5.5.8);
+    // a data item has no event stream to refresh.
+    if (!subscription->FindEventItem(*ids[1]))
+      co_return CallMethodStatus(StatusCode::Bad_MonitoredItemIdInvalid);
+    item_ids.push_back(*ids[1]);
+  } else {
+    item_ids = subscription->EventItemIds();
+    // "called on a SubscriptionId that has no event MonitoredItems" (§5.5.7
+    // Table 19).
+    if (item_ids.empty())
+      co_return CallMethodStatus(StatusCode::Bad_NothingToDo);
+  }
+
+  // Ask for every item's Conditions first, then queue the whole refresh at
+  // once: nothing else is queued between one item's brackets that way, apart
+  // from what the backing subscription delivers, which §5.5.7 allows ("The
+  // Server may intersperse new Event Notifications").
+  const ServiceContext context = session->GetServiceContext();
+  std::vector<std::pair<MonitoredItemId, std::vector<Event>>> refreshed;
+  for (const MonitoredItemId item_id : item_ids) {
+    auto item = subscription->FindEventItem(item_id);
+    if (!item)
+      continue;
+    auto conditions =
+        co_await callbacks_.condition_refresh->GetRetainedConditions(
+            context, std::move(item->item_to_monitor), std::move(item->filter));
+    refreshed.emplace_back(item_id, std::move(conditions));
+    // The awaits above may have outlived the subscription.
+    session = FindAttachedSession(connection);
+    subscription =
+        session ? session->UseSubscriptionForCall(subscription_id) : nullptr;
+    if (!subscription)
+      co_return CallMethodStatus(StatusCode::Bad_SubscriptionIdInvalid);
+  }
+
+  // Every copy of one refresh's brackets carries the same EventId (§5.5.7).
+  const Event start =
+      MakeRefreshEvent(id::RefreshStartEventType, u"Condition refresh started");
+  const Event end =
+      MakeRefreshEvent(id::RefreshEndEventType, u"Condition refresh ended");
+  for (const auto& [item_id, conditions] : refreshed)
+    subscription->QueueConditionRefresh(item_id, start, conditions, end);
+  LOG_INFO(logger_) << "OPC UA ConditionRefresh queued"
+                    << LOG_TAG("SubscriptionId", subscription_id)
+                    << LOG_TAG("Items", refreshed.size())
+                    << LOG_TAG("Conditions",
+                               refreshed.empty()
+                                   ? std::size_t{0}
+                                   : refreshed.front().second.size());
+  co_return CallMethodStatus(StatusCode::Good);
 }
 
 Awaitable<std::vector<std::optional<ua::Range>>> ServerRuntime::ReadEuRanges(
@@ -865,6 +1115,9 @@ Awaitable<ResponseBody> ServerRuntime::Handle(ConnectionState& connection,
             co_return SessionMissingResponse<ResponseBody>();
           // cppcheck-suppress nullPointerRedundantCheck
           co_return ResponseBody{session->BrowseNext(typed_request)};
+        } else if constexpr (std::is_same_v<T, ua::CallRequest>) {
+          co_return co_await HandleCall(connection, std::move(typed_request),
+                                        trace_parent, on_behalf_of);
         } else if constexpr (std::is_same_v<T, ua::RegisterNodesRequest>) {
           // OPC UA Part 4 §5.3.2: registration is an optional optimization;
           // with no registered-node handles maintained, echo the requested

@@ -133,6 +133,16 @@ enum class StatusCode : unsigned {
   // Publish Description,
   // https://reference.opcfoundation.org/Core/Part4/v105/docs/5.14.5.1
   Bad_TooManyPublishRequests = Bad | 0x78,
+  // Method-call argument faults (BadArgumentsMissing 0x80760000,
+  // BadTooManyArguments 0x80E50000), and BadInternalError 0x80020000
+  // — OPC UA Part 4 §5.12.2.4 StatusCodes (Table 61, Call Operation Level
+  // Result Codes),
+  // https://reference.opcfoundation.org/Core/Part4/v105/docs/5.12.2.4 (values:
+  // https://raw.githubusercontent.com/OPCFoundation/UA-Nodeset/latest/Schema/StatusCode.csv,
+  // verified 2026-12-20).
+  Bad_ArgumentsMissing = Bad | 0x76,
+  Bad_TooManyArguments = Bad | 0xE5,
+  Bad_InternalError = Bad | 0x02,
   // The host name the client dialled is not in the server certificate's SAN
   // (BadCertificateHostNameInvalid, wire 0x80160000) — OPC UA Part 4 §6.1.3
   // Determining if a Certificate is trusted,

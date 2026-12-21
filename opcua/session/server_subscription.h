@@ -1,6 +1,7 @@
 #pragma once
 
 #include "opcua/base/any_executor.h"
+#include "opcua/events/event.h"
 #include "opcua/message.h"
 #include "opcua/monitored/monitored_item.h"
 #include "opcua/services/service_callbacks.h"
@@ -120,6 +121,35 @@ class ServerSubscription {
   // The node a monitored item samples, if the item exists.
   [[nodiscard]] std::optional<ReadValueId> FindMonitoredNode(
       MonitoredItemId monitored_item_id) const;
+  // The ids of this subscription's event items (those monitoring the
+  // EventNotifier attribute), in ascending order.
+  [[nodiscard]] std::vector<MonitoredItemId> EventItemIds() const;
+  // The node and filter event item `monitored_item_id` monitors; nullopt when
+  // the subscription has no such item or it is not an event item.
+  struct EventItemView {
+    ReadValueId item_to_monitor;
+    std::optional<MonitoringFilter> filter;
+  };
+  [[nodiscard]] std::optional<EventItemView> FindEventItem(
+      MonitoredItemId monitored_item_id) const;
+  // Queues one Condition refresh into event item `monitored_item_id`: `start`,
+  // each of `conditions`, then `end`, each projected onto the item's select
+  // clauses (OPC UA Part 9 §5.5.8 ConditionRefresh2 Method,
+  // https://reference.opcfoundation.org/Core/Part9/v105/docs/5.5.8). The
+  // content filter is the caller's to have applied to `conditions`; the two
+  // brackets ignore it (Part 9 §4.5 Condition state synchronization,
+  // https://reference.opcfoundation.org/Core/Part9/v105/docs/4.5). Each lands
+  // in the item's queue like a live notification, so a refresh longer than
+  // the item's queue size loses its oldest entries like any burst. False when
+  // there is no such event item.
+  bool QueueConditionRefresh(MonitoredItemId monitored_item_id,
+                             const Event& start,
+                             std::span<const Event> conditions,
+                             const Event& end);
+  // Queues `event` into every event item, ignoring their content filters
+  // (Part 9 §4.5): a RefreshRequiredEvent.
+  void QueueToEveryEventItem(const Event& event);
+
   ua::DeleteMonitoredItemsResponse DeleteMonitoredItems(
       const ua::DeleteMonitoredItemsRequest& request);
   ua::SetMonitoringModeResponse SetMonitoringMode(

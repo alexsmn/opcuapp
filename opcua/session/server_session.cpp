@@ -439,6 +439,11 @@ ua::BrowseNextResponse ServerSession::BrowseNext(
   return response;
 }
 
+void ServerSession::QueueToEveryEventItem(const Event& event) {
+  for (auto& [_, subscription] : subscriptions_)
+    subscription->QueueToEveryEventItem(event);
+}
+
 std::vector<SubscriptionId> ServerSession::GetSubscriptionIds() const {
   std::vector<SubscriptionId> result;
   result.reserve(publish_order_.size());

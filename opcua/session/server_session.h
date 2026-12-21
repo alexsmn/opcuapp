@@ -104,6 +104,20 @@ class ServerSession : private ServerSessionContext {
   ua::BrowseNextResponse BrowseNext(const ua::BrowseNextRequest& request);
   std::vector<SubscriptionId> GetSubscriptionIds() const;
   bool HasSubscription(SubscriptionId subscription_id) const;
+  // This session's subscription `subscription_id`, for a method that names it
+  // (ConditionRefresh, OPC UA Part 9 §5.5.7,
+  // https://reference.opcfoundation.org/Core/Part9/v105/docs/5.5.7): like any
+  // service call naming it, the call restarts its lifetime. Null when the
+  // session holds no such subscription.
+  ServerSubscription* UseSubscriptionForCall(SubscriptionId subscription_id) {
+    return UseSubscription(subscription_id);
+  }
+  // Queues `event` into every event item of every subscription of this
+  // session, ignoring their content filters; for a RefreshRequiredEvent (OPC
+  // UA Part 9 §4.5 Condition state synchronization,
+  // https://reference.opcfoundation.org/Core/Part9/v105/docs/4.5). Does not
+  // restart any subscription's lifetime: the client did not name it.
+  void QueueToEveryEventItem(const Event& event);
 
  private:
   struct ByteStringHash {
