@@ -1,6 +1,7 @@
 #include "opcua/session/server_runtime.h"
 
 #include "opcua/session/server_runtime_contract_test.h"
+#include "opcua/ua/ua_binary_codec.h"
 
 #include <gtest/gtest.h>
 
@@ -561,6 +562,172 @@ TEST_F(ConfiguredRuntimeTest, WriteRefusesByteStringsOverMaxByteStringLength) {
   EXPECT_EQ(response->results[1].code(), StatusCode::Bad_OutOfRange);
   EXPECT_EQ(response->results[2].code(), StatusCode::Bad_OutOfRange);
   // Only the value within the limit reached the application.
+  ASSERT_EQ(services_.last_write_inputs.size(), 1u);
+  EXPECT_EQ(services_.last_write_inputs[0].node_id, NumericNode(1));
+}
+
+// Read applies each ReadValueId's indexRange to the value the application
+// returned: a valid range selects elements, one past the end has no data, and
+// a malformed one is refused. OPC UA Part 4 §5.11.2.2 Parameters,
+// https://reference.opcfoundation.org/Core/Part4/v105/docs/5.11.2.2, and §7.27
+// NumericRange, https://reference.opcfoundation.org/Core/Part4/v105/docs/7.27
+TEST_F(ConfiguredRuntimeTest, ReadAppliesTheIndexRange) {
+  services_.read = [](ServiceContext, std::vector<ReadValueId> inputs) {
+    return StatusOr<std::vector<DataValue>>{std::vector<DataValue>(
+        inputs.size(),
+        DataValue{Variant{std::vector<Int32>{2, 33, 12, 0, 99}}, {}, {}, {}})};
+  };
+  ServerRuntime runtime{ServerRuntimeContext{
+      .executor = AnyExecutor{executor_},
+      .session_manager = session_manager_,
+      .callbacks =
+          services_.MakeCallbacks(AnyExecutor{executor_}, backing_states_),
+      .now = [this] { return now_; },
+  }};
+  ConnectionState connection = Activate(runtime);
+
+  const auto value_with_range = [](std::string range) {
+    return ua::ReadValueId{
+        .node_id = NumericNode(1),
+        .attribute_id = static_cast<UInt32>(AttributeId::Value),
+        .index_range = std::move(range)};
+  };
+  const auto body = WaitAwaitable(
+      executor_,
+      runtime.Handle(
+          connection,
+          RequestBody{ua::ReadRequest{
+              .nodes_to_read = {value_with_range(""), value_with_range("3:7"),
+                                value_with_range("7:9"),
+                                value_with_range("5:5")}}}));
+
+  const auto* response = std::get_if<ua::ReadResponse>(&body);
+  ASSERT_NE(response, nullptr);
+  ASSERT_EQ(response->results.size(), 4u);
+  EXPECT_EQ(response->results[0].value,
+            (Variant{std::vector<Int32>{2, 33, 12, 0, 99}}));
+  EXPECT_EQ(response->results[1].status_code, StatusCode::Good);
+  EXPECT_EQ(response->results[1].value, (Variant{std::vector<Int32>{0, 99}}));
+  EXPECT_EQ(response->results[2].status_code, StatusCode::Bad_IndexRangeNoData);
+  EXPECT_TRUE(response->results[2].value.is_null());
+  EXPECT_EQ(response->results[3].status_code,
+            StatusCode::Bad_IndexRangeInvalid);
+}
+
+// A PercentDeadband is granted only where the runtime can read the node's
+// EURange Property, as the session's user: found by TranslateBrowsePaths
+// ("0:EURange" under HasProperty), then read. OPC UA Part 8 §7.2
+// PercentDeadband, https://reference.opcfoundation.org/Core/Part8/v105/docs/7.2
+TEST_F(ConfiguredRuntimeTest, PercentDeadbandReadsTheNodesEURange) {
+  const NodeId analog = NumericNode(1);
+  const NodeId eu_range = NumericNode(900);
+  services_.translate_browse_paths = [&](std::vector<BrowsePath> paths) {
+    std::vector<BrowsePathResult> results;
+    for (const auto& path : paths) {
+      if (path.node_id == analog)
+        results.push_back(
+            {.targets = {{.target_id = ExpandedNodeId{eu_range, {}, 0}}}});
+      else
+        results.push_back({.status_code = StatusCode::Bad_BrowseNameInvalid});
+    }
+    return StatusOr<std::vector<BrowsePathResult>>{std::move(results)};
+  };
+  services_.read = [&](ServiceContext, std::vector<ReadValueId> inputs) {
+    std::vector<DataValue> results;
+    for (const auto& input : inputs) {
+      results.push_back(input.node_id == eu_range
+                            ? DataValue{Variant{ua::ToExtensionObject(
+                                            ua::Range{.low = 0, .high = 100})},
+                                        {},
+                                        {},
+                                        {}}
+                            : DataValue{});
+    }
+    return StatusOr<std::vector<DataValue>>{std::move(results)};
+  };
+  ServerRuntime runtime{ServerRuntimeContext{
+      .executor = AnyExecutor{executor_},
+      .session_manager = session_manager_,
+      .callbacks =
+          services_.MakeCallbacks(AnyExecutor{executor_}, backing_states_),
+      .now = [this] { return now_; },
+  }};
+  ConnectionState connection = Activate(runtime);
+  const auto subscription = std::get<CreateSubscriptionResponse>(WaitAwaitable(
+      executor_,
+      runtime.Handle(connection,
+                     RequestBody{CreateSubscriptionRequest{
+                         .parameters = {.publishing_interval_ms = 100,
+                                        .lifetime_count = 60,
+                                        .max_keep_alive_count = 3,
+                                        .publishing_enabled = true}}})));
+  ASSERT_EQ(subscription.status.code(), StatusCode::Good);
+
+  const auto percent_item = [](NodeId node) {
+    return MonitoredItemCreateRequest{
+        .item_to_monitor = {.node_id = std::move(node),
+                            .attribute_id = AttributeId::Value},
+        .requested_parameters = {
+            .filter = MonitoringFilter{DataChangeFilter{
+                .deadband_type = DeadbandType::Percent, .deadband_value = 5}},
+            .queue_size = 1}};
+  };
+  const auto body = WaitAwaitable(
+      executor_,
+      runtime.Handle(connection,
+                     RequestBody{CreateMonitoredItemsRequest{
+                         .subscription_id = subscription.subscription_id,
+                         .items_to_create = {percent_item(analog),
+                                             percent_item(NumericNode(2))}}}));
+
+  const auto* response = std::get_if<CreateMonitoredItemsResponse>(&body);
+  ASSERT_NE(response, nullptr);
+  ASSERT_EQ(response->results.size(), 2u);
+  EXPECT_EQ(response->results[0].status.code(), StatusCode::Good);
+  EXPECT_EQ(response->results[1].status.code(),
+            StatusCode::Bad_DeadbandFilterInvalid);
+  ASSERT_EQ(services_.last_translate_browse_paths_inputs.size(), 2u);
+  const auto& element =
+      services_.last_translate_browse_paths_inputs[0].relative_path;
+  ASSERT_EQ(element.size(), 1u);
+  EXPECT_EQ(element[0].target_name, (QualifiedName{"EURange", 0}));
+}
+
+// A Write through an indexRange is refused for that node alone — with
+// Bad_WriteNotSupported for a valid range, Bad_IndexRangeInvalid for a
+// malformed one — and the other nodes are still written. OPC UA Part 4
+// §5.11.4.2 Parameters,
+// https://reference.opcfoundation.org/Core/Part4/v105/docs/5.11.4.2
+TEST_F(ConfiguredRuntimeTest, WriteRefusesAnIndexRange) {
+  ServerRuntime runtime{ServerRuntimeContext{
+      .executor = AnyExecutor{executor_},
+      .session_manager = session_manager_,
+      .callbacks =
+          services_.MakeCallbacks(AnyExecutor{executor_}, backing_states_),
+      .now = [this] { return now_; },
+  }};
+  ConnectionState connection = Activate(runtime);
+
+  const auto write_of = [](UInt32 node, std::string range) {
+    return ua::WriteValue{
+        .node_id = NumericNode(node),
+        .attribute_id = static_cast<UInt32>(AttributeId::Value),
+        .index_range = std::move(range),
+        .value = DataValue{Variant{std::vector<Int32>{1}}, {}, {}, {}}};
+  };
+  const auto body = WaitAwaitable(
+      executor_,
+      runtime.Handle(connection,
+                     RequestBody{ua::WriteRequest{
+                         .nodes_to_write = {write_of(1, ""), write_of(2, "1"),
+                                            write_of(3, "2:1")}}}));
+
+  const auto* response = std::get_if<ua::WriteResponse>(&body);
+  ASSERT_NE(response, nullptr);
+  ASSERT_EQ(response->results.size(), 3u);
+  EXPECT_EQ(response->results[0].code(), StatusCode::Good);
+  EXPECT_EQ(response->results[1].code(), StatusCode::Bad_WriteNotSupported);
+  EXPECT_EQ(response->results[2].code(), StatusCode::Bad_IndexRangeInvalid);
   ASSERT_EQ(services_.last_write_inputs.size(), 1u);
   EXPECT_EQ(services_.last_write_inputs[0].node_id, NumericNode(1));
 }

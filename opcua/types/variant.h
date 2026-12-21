@@ -286,7 +286,12 @@ inline constexpr bool Variant::is_scalar() const noexcept {
 }
 
 inline constexpr bool Variant::operator==(const Variant& other) const noexcept {
-  if (type() == Type::DOUBLE || other.type() == DOUBLE) {
+  // A scalar Double compares within an epsilon, against any number. Arrays
+  // compare element for element: type() names an array's element type too, and
+  // get(double) fails on any array, so taking this path for a Double array
+  // made two equal arrays unequal.
+  if (is_scalar() && other.is_scalar() &&
+      (type() == Type::DOUBLE || other.type() == DOUBLE)) {
     double a = 0.0, b = 0.0;
     return get(a) && other.get(b) &&
            std::abs(a - b) < std::numeric_limits<double>::epsilon();

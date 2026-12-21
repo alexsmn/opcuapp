@@ -3,6 +3,8 @@
 #include "opcua/base/any_executor.h"
 #include "opcua/base/async_completion.h"
 #include "opcua/base/boost_log.h"
+#include "opcua/types/standard_node_ids.h"
+#include "opcua/ua/ua_extension_object_any.h"
 
 #include <algorithm>
 #include <cassert>
@@ -20,6 +22,16 @@ namespace opcua {
 namespace {
 
 BoostLogger logger_{LOG_NAME("ServerRuntime")};
+
+// True when `parameters` ask for a PercentDeadband, which needs the node's
+// EURange (OPC UA Part 8 §7.2 PercentDeadband,
+// https://reference.opcfoundation.org/Core/Part8/v105/docs/7.2).
+bool AsksForPercentDeadband(const MonitoringParameters& parameters) {
+  const auto* filter = parameters.filter
+                           ? std::get_if<DataChangeFilter>(&*parameters.filter)
+                           : nullptr;
+  return filter && filter->deadband_type == DeadbandType::Percent;
+}
 
 template <typename Response>
 Response SessionMissingResponse() {
@@ -319,6 +331,68 @@ Awaitable<ServiceResponse> ServerRuntime::HandleServiceRequest(
                             .service_context = std::move(service_context),
                             .operation_limits = operation_limits_}};
   co_return co_await handler.Handle(std::move(request));
+}
+
+Awaitable<std::vector<std::optional<ua::Range>>> ServerRuntime::ReadEuRanges(
+    const ServerSession& session,
+    std::vector<std::optional<NodeId>> nodes,
+    const std::string& trace_parent,
+    const NodeId& on_behalf_of) const {
+  std::vector<std::optional<ua::Range>> ranges(nodes.size());
+  ua::TranslateBrowsePathsToNodeIdsRequest translate;
+  std::vector<std::size_t> asked;
+  for (std::size_t i = 0; i < nodes.size(); ++i) {
+    if (!nodes[i])
+      continue;
+    asked.push_back(i);
+    translate.browse_paths.push_back(
+        {.starting_node = *nodes[i],
+         .relative_path = {
+             .elements = {{.reference_type_id = NodeId{id::HasProperty},
+                           .is_inverse = false,
+                           .include_subtypes = true,
+                           .target_name = QualifiedName{"EURange", 0}}}}});
+  }
+  if (asked.empty())
+    co_return ranges;
+
+  auto translated = co_await HandleServiceRequest(
+      session, ServiceRequest{std::move(translate)}, trace_parent,
+      on_behalf_of);
+  const auto* paths =
+      std::get_if<ua::TranslateBrowsePathsToNodeIdsResponse>(&translated);
+  if (!paths)
+    co_return ranges;
+
+  ua::ReadRequest read;
+  std::vector<std::size_t> found;
+  for (std::size_t j = 0; j < asked.size() && j < paths->results.size(); ++j) {
+    const auto& result = paths->results[j];
+    if (!result.status_code.good() || result.targets.empty())
+      continue;
+    found.push_back(asked[j]);
+    read.nodes_to_read.push_back(
+        {.node_id = result.targets.front().target_id.node_id(),
+         .attribute_id = static_cast<UInt32>(AttributeId::Value)});
+  }
+  if (found.empty())
+    co_return ranges;
+
+  auto read_response = co_await HandleServiceRequest(
+      session, ServiceRequest{std::move(read)}, trace_parent, on_behalf_of);
+  const auto* values = std::get_if<ua::ReadResponse>(&read_response);
+  if (!values)
+    co_return ranges;
+  for (std::size_t k = 0; k < found.size() && k < values->results.size(); ++k) {
+    const auto& value = values->results[k];
+    const auto* body = value.value.get_if<ExtensionObject>();
+    ua::Range range;
+    if (!IsBad(value.status_code) && body &&
+        ua::FromAnyExtensionObject(*body, range)) {
+      ranges[found[k]] = range;
+    }
+  }
+  co_return ranges;
 }
 
 void ServerRuntime::Detach(ConnectionState& connection) {
@@ -714,14 +788,45 @@ Awaitable<ResponseBody> ServerRuntime::Handle(ConnectionState& connection,
             co_return ResponseBody{
                 SessionMissingResponse<CreateMonitoredItemsResponse>()};
           // cppcheck-suppress nullPointerRedundantCheck
-          co_return ResponseBody{session->CreateMonitoredItems(typed_request)};
+          std::vector<std::optional<NodeId>> percent_nodes;
+          for (const auto& item : typed_request.items_to_create) {
+            percent_nodes.push_back(
+                AsksForPercentDeadband(item.requested_parameters)
+                    ? std::optional{item.item_to_monitor.node_id}
+                    : std::nullopt);
+          }
+          auto eu_ranges = co_await ReadEuRanges(
+              *session, std::move(percent_nodes), trace_parent, on_behalf_of);
+          // The session may have gone while its EURanges were read.
+          session = FindAttachedSession(connection);
+          if (!session)
+            co_return ResponseBody{
+                SessionMissingResponse<CreateMonitoredItemsResponse>()};
+          co_return ResponseBody{
+              session->CreateMonitoredItems(typed_request, eu_ranges)};
         } else if constexpr (std::is_same_v<T, ModifyMonitoredItemsRequest>) {
           auto* session = FindAttachedSession(connection);
           if (!session)
             co_return ResponseBody{
                 SessionMissingResponse<ModifyMonitoredItemsResponse>()};
           // cppcheck-suppress nullPointerRedundantCheck
-          co_return ResponseBody{session->ModifyMonitoredItems(typed_request)};
+          std::vector<std::optional<NodeId>> percent_nodes;
+          for (const auto& item : typed_request.items_to_modify) {
+            const auto node = session->FindMonitoredNode(
+                typed_request.subscription_id, item.monitored_item_id);
+            percent_nodes.push_back(
+                node && AsksForPercentDeadband(item.requested_parameters)
+                    ? std::optional{node->node_id}
+                    : std::nullopt);
+          }
+          auto eu_ranges = co_await ReadEuRanges(
+              *session, std::move(percent_nodes), trace_parent, on_behalf_of);
+          session = FindAttachedSession(connection);
+          if (!session)
+            co_return ResponseBody{
+                SessionMissingResponse<ModifyMonitoredItemsResponse>()};
+          co_return ResponseBody{
+              session->ModifyMonitoredItems(typed_request, eu_ranges)};
         } else if constexpr (std::is_same_v<T,
                                             ua::DeleteMonitoredItemsRequest>) {
           auto* session = FindAttachedSession(connection);

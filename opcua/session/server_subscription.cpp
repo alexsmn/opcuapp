@@ -20,6 +20,71 @@ bool IsSupportedMonitoredAttribute(AttributeId attribute_id) {
          IsAttributeEventNotifier(attribute_id);
 }
 
+// The EURange given for item `index`, if any.
+std::optional<ua::Range> EuRangeAt(
+    std::span<const std::optional<ua::Range>> eu_ranges,
+    std::size_t index) {
+  return index < eu_ranges.size() ? eu_ranges[index] : std::nullopt;
+}
+
+// For two arrays of the number type `T`: whether their sizes differ or any
+// element moved by more than `threshold`. nullopt when they are not both
+// arrays of `T`.
+template <class T>
+std::optional<bool> NumericArrayExceeds(const Variant& previous,
+                                        const Variant& current,
+                                        double threshold) {
+  const auto* previous_array = previous.get_if<std::vector<T>>();
+  const auto* current_array = current.get_if<std::vector<T>>();
+  if (!previous_array || !current_array)
+    return std::nullopt;
+  if (previous_array->size() != current_array->size())
+    return true;
+  for (std::size_t i = 0; i < current_array->size(); ++i) {
+    if (std::abs(static_cast<double>((*current_array)[i]) -
+                 static_cast<double>((*previous_array)[i])) > threshold) {
+      return true;
+    }
+  }
+  return false;
+}
+
+template <class... T>
+std::optional<bool> AnyNumericArrayExceeds(const Variant& previous,
+                                           const Variant& current,
+                                           double threshold) {
+  std::optional<bool> result;
+  // Stops at the first number type both values hold.
+  static_cast<void>(
+      ((result = NumericArrayExceeds<T>(previous, current, threshold))
+           .has_value() ||
+       ...));
+  return result;
+}
+
+// True when `current` differs from `previous` by more than `threshold`:
+// "Generate a Notification if (absolute value of (last cached value - current
+// value) > AbsoluteDeadband)", and for arrays "the entire array is returned if
+// any array element exceeds the AbsoluteDeadband, or the size or dimension of
+// the array changes" (OPC UA Part 4 §7.22.2 DataChangeFilter,
+// https://reference.opcfoundation.org/Core/Part4/v105/docs/7.22.2). A value
+// that is not a number, or an array of them, is always reported.
+bool ExceedsDeadband(const Variant& previous,
+                     const Variant& current,
+                     double threshold) {
+  if (previous.is_scalar() && current.is_scalar()) {
+    double previous_number = 0.0;
+    double current_number = 0.0;
+    if (previous.get(previous_number) && current.get(current_number))
+      return std::abs(current_number - previous_number) > threshold;
+    return true;
+  }
+  return AnyNumericArrayExceeds<Int8, UInt8, Int16, UInt16, Int32, UInt32,
+                                Int64, UInt64, Float, Double>(previous, current,
+                                                              threshold)
+      .value_or(true);
+}
+
 }  // namespace
 
 SubscriptionParameters ServerSubscription::ReviseParameters(
@@ -118,7 +183,8 @@ std::optional<DateTime> ServerSubscription::NextPublishDeadline() const {
 }
 
 CreateMonitoredItemsResponse ServerSubscription::CreateMonitoredItems(
-    const CreateMonitoredItemsRequest& request) {
+    const CreateMonitoredItemsRequest& request,
+    std::span<const std::optional<ua::Range>> eu_ranges) {
   if (request.subscription_id != subscription_id_) {
     return {.status = StatusCode::Bad_SubscriptionIdInvalid};
   }
@@ -126,11 +192,37 @@ CreateMonitoredItemsResponse ServerSubscription::CreateMonitoredItems(
   CreateMonitoredItemsResponse response{.status = StatusCode::Good};
   response.results.reserve(request.items_to_create.size());
 
-  for (const auto& source_item : request.items_to_create) {
+  for (std::size_t index = 0; index < request.items_to_create.size(); ++index) {
+    const auto& source_item = request.items_to_create[index];
+    // A malformed indexRange is refused here (OPC UA Part 4 §5.13.2.4
+    // StatusCodes,
+    // https://reference.opcfoundation.org/Core/Part4/v105/docs/5.13.2.4). A
+    // range with no data in it is reported in the notifications instead, since
+    // a SCADA value's length is not fixed.
+    std::optional<NumericRange> numeric_range;
+    if (source_item.index_range && !source_item.index_range->empty()) {
+      auto parsed = ParseNumericRange(*source_item.index_range);
+      if (!parsed) {
+        response.results.push_back({.status = parsed.error()});
+        continue;
+      }
+      numeric_range = std::move(*parsed);
+    }
+    auto eu_range = EuRangeAt(eu_ranges, index);
+    if (auto status =
+            ValidateFilter(source_item.item_to_monitor,
+                           source_item.requested_parameters, eu_range);
+        !status) {
+      response.results.push_back({.status = status});
+      continue;
+    }
+
     auto item = std::make_shared<Item>();
     item->monitored_item_id = next_monitored_item_id_++;
     item->item_to_monitor = source_item.item_to_monitor;
     item->index_range = source_item.index_range;
+    item->numeric_range = std::move(numeric_range);
+    item->eu_range = std::move(eu_range);
     item->monitoring_mode = source_item.monitoring_mode;
     item->parameters = source_item.requested_parameters;
 
@@ -153,7 +245,8 @@ CreateMonitoredItemsResponse ServerSubscription::CreateMonitoredItems(
 }
 
 ModifyMonitoredItemsResponse ServerSubscription::ModifyMonitoredItems(
-    const ModifyMonitoredItemsRequest& request) {
+    const ModifyMonitoredItemsRequest& request,
+    std::span<const std::optional<ua::Range>> eu_ranges) {
   if (request.subscription_id != subscription_id_) {
     return {.status = StatusCode::Bad_SubscriptionIdInvalid};
   }
@@ -161,7 +254,8 @@ ModifyMonitoredItemsResponse ServerSubscription::ModifyMonitoredItems(
   ModifyMonitoredItemsResponse response{.status = StatusCode::Good};
   response.results.reserve(request.items_to_modify.size());
 
-  for (const auto& source_item : request.items_to_modify) {
+  for (std::size_t index = 0; index < request.items_to_modify.size(); ++index) {
+    const auto& source_item = request.items_to_modify[index];
     const auto item_it = items_.find(source_item.monitored_item_id);
     if (item_it == items_.end()) {
       response.results.push_back(
@@ -170,7 +264,17 @@ ModifyMonitoredItemsResponse ServerSubscription::ModifyMonitoredItems(
     }
 
     auto& item = *item_it->second;
+    auto eu_range = EuRangeAt(eu_ranges, index);
+    if (auto status = ValidateFilter(
+            item.item_to_monitor, source_item.requested_parameters, eu_range);
+        !status) {
+      response.results.push_back({.status = status});
+      continue;
+    }
     item.parameters = source_item.requested_parameters;
+    item.eu_range = std::move(eu_range);
+    // A changed filter starts from the next value.
+    item.last_reported_value.reset();
     RebindItem(item);
 
     response.results.push_back(
@@ -622,9 +726,11 @@ void ServerSubscription::RebindItem(Item& item) {
 
   MonitoringParameters parameters = item.parameters;
   parameters.client_handle = item.backing_client_handle;
+  // The backing subscription samples the whole value: this subscription
+  // applies the indexRange itself (QueueDataChange), so it must not be applied
+  // twice.
   MonitoredItemCreateRequest request{
       .item_to_monitor = item.item_to_monitor,
-      .index_range = item.index_range,
       .monitoring_mode = item.monitoring_mode,
       .requested_parameters = std::move(parameters)};
 
@@ -704,37 +810,90 @@ void ServerSubscription::OnSubscriptionError(Status status) {
 
 bool ServerSubscription::PassesDeadband(const Item& item,
                                         const DataValue& data_value) {
-  // OPC UA Part 4 §7.22.2 DataChangeFilter: an absolute deadband reports a
-  // value only when it differs from the last reported value by at least the
-  // deadband. https://reference.opcfoundation.org/Core/Part4/v105/docs/7.22.2
+  // OPC UA Part 4 §7.22.2 DataChangeFilter: a deadband reports a value only
+  // when it differs from the last reported value by more than the deadband.
+  // https://reference.opcfoundation.org/Core/Part4/v105/docs/7.22.2
   const auto* filter =
       item.parameters.filter
           ? std::get_if<DataChangeFilter>(&*item.parameters.filter)
           : nullptr;
-  if (!filter || filter->deadband_type != DeadbandType::Absolute ||
-      filter->deadband_value <= 0) {
+  if (!filter || filter->deadband_value <= 0)
+    return true;
+  double threshold = 0.0;
+  if (filter->deadband_type == DeadbandType::Absolute) {
+    threshold = filter->deadband_value;
+  } else if (filter->deadband_type == DeadbandType::Percent && item.eu_range) {
+    // OPC UA Part 8 §7.2 PercentDeadband: the deadband is "the percentage of
+    // the EURange",
+    // https://reference.opcfoundation.org/Core/Part8/v105/docs/7.2
+    threshold = filter->deadband_value / 100.0 *
+                std::abs(item.eu_range->high - item.eu_range->low);
+  } else {
     return true;
   }
   if (!item.last_reported_value.has_value()) {
     return true;  // The first value is always reported.
   }
-  // A status-code change is always reported regardless of the deadband.
+  // "Deadband is ignored if the status of the data item changes."
   if (item.last_reported_value->status_code != data_value.status_code) {
     return true;
   }
-  double previous = 0.0;
-  double current = 0.0;
-  if (!item.last_reported_value->value.get(previous) ||
-      !data_value.value.get(current)) {
-    return true;  // Non-numeric values are always reported.
+  return ExceedsDeadband(item.last_reported_value->value, data_value.value,
+                         threshold);
+}
+
+Status ServerSubscription::ValidateFilter(
+    const ReadValueId& item_to_monitor,
+    const MonitoringParameters& parameters,
+    const std::optional<ua::Range>& eu_range) {
+  const auto* filter = parameters.filter
+                           ? std::get_if<DataChangeFilter>(&*parameters.filter)
+                           : nullptr;
+  if (!filter)
+    return StatusCode::Good;
+  // Attributes other than Value "are only monitored for a change in value.
+  // The filter is not used for these Attributes" (OPC UA Part 4 §5.13.1.1
+  // Overview,
+  // https://reference.opcfoundation.org/Core/Part4/v105/docs/5.13.1.1), so a
+  // DataChangeFilter on one is Bad_FilterNotAllowed, "a monitoring filter
+  // cannot be used in combination with the attribute specified" (§7.38.2
+  // Common StatusCodes,
+  // https://reference.opcfoundation.org/Core/Part4/v105/docs/7.38.2).
+  if (item_to_monitor.attribute_id != AttributeId::Value)
+    return StatusCode::Bad_FilterNotAllowed;
+  switch (filter->deadband_type) {
+    case DeadbandType::None:
+      return StatusCode::Good;
+    case DeadbandType::Absolute:
+      return filter->deadband_value >= 0
+                 ? Status{StatusCode::Good}
+                 : Status{StatusCode::Bad_DeadbandFilterInvalid};
+    case DeadbandType::Percent:
+      // "Specifying a deadbandValue outside of this range [0..100] will be
+      // rejected", and a PercentDeadband "is not supported, since an EURange
+      // is not configured" — OPC UA Part 8 §7.2 PercentDeadband,
+      // https://reference.opcfoundation.org/Core/Part8/v105/docs/7.2
+      return filter->deadband_value >= 0 && filter->deadband_value <= 100 &&
+                     eu_range.has_value()
+                 ? Status{StatusCode::Good}
+                 : Status{StatusCode::Bad_DeadbandFilterInvalid};
   }
-  return std::abs(current - previous) >= filter->deadband_value;
+  return StatusCode::Bad_DeadbandFilterInvalid;
+}
+
+std::optional<ReadValueId> ServerSubscription::FindMonitoredNode(
+    MonitoredItemId monitored_item_id) const {
+  const auto item_it = items_.find(monitored_item_id);
+  if (item_it == items_.end())
+    return std::nullopt;
+  return item_it->second->item_to_monitor;
 }
 
 void ServerSubscription::QueueDataChange(Item& item,
-                                         const DataValue& data_value) {
+                                         const DataValue& sampled_value) {
   if (item.monitoring_mode != MonitoringMode::Reporting)
     return;
+  const DataValue data_value = ApplyIndexRange(item, sampled_value);
   if (!PassesDeadband(item, data_value))
     return;
   item.last_reported_value = data_value;
@@ -743,6 +902,25 @@ void ServerSubscription::QueueDataChange(Item& item,
       DataChangeNotification{
           .monitored_items = {{.client_handle = item.parameters.client_handle,
                                .value = data_value}}});
+}
+
+DataValue ServerSubscription::ApplyIndexRange(const Item& item,
+                                              const DataValue& data_value) {
+  if (!item.numeric_range || IsBad(data_value.status_code))
+    return data_value;
+  // A range with no data is reported in the notification: "if the length of
+  // the array is dynamic, the Server shall return this status in a Publish
+  // response" (OPC UA Part 4 §5.13.2.4 StatusCodes,
+  // https://reference.opcfoundation.org/Core/Part4/v105/docs/5.13.2.4).
+  DataValue result = data_value;
+  auto selected = ApplyNumericRange(data_value.value, *item.numeric_range);
+  if (selected) {
+    result.value = std::move(*selected);
+  } else {
+    result.value = Variant{};
+    result.set_status(selected.error());
+  }
+  return result;
 }
 
 void ServerSubscription::QueueEventFields(Item& item,

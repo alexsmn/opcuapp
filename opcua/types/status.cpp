@@ -165,6 +165,19 @@ const Entry kEntries[] = {
      L"Значение недоступно для чтения"},
     {opcua::StatusCode::Bad_ResponseTooLarge, "Bad_ResponseTooLarge",
      L"Размер ответа превышает допустимый"},
+    {opcua::StatusCode::Bad_IndexRangeInvalid, "Bad_IndexRangeInvalid",
+     L"Неправильный диапазон индексов"},
+    {opcua::StatusCode::Bad_IndexRangeNoData, "Bad_IndexRangeNoData",
+     L"В диапазоне индексов нет данных"},
+    {opcua::StatusCode::Bad_IndexRangeDataMismatch,
+     "Bad_IndexRangeDataMismatch",
+     L"Записываемые данные не соответствуют диапазону индексов"},
+    {opcua::StatusCode::Bad_FilterNotAllowed, "Bad_FilterNotAllowed",
+     L"Фильтр неприменим к данному атрибуту"},
+    {opcua::StatusCode::Bad_DeadbandFilterInvalid, "Bad_DeadbandFilterInvalid",
+     L"Неправильная зона нечувствительности"},
+    {opcua::StatusCode::Bad_WriteNotSupported, "Bad_WriteNotSupported",
+     L"Такая запись не поддерживается"},
 };
 
 const Entry* FindEntry(opcua::StatusCode status_code) {

@@ -5,12 +5,14 @@
 #include "opcua/monitored/monitored_item.h"
 #include "opcua/services/service_callbacks.h"
 #include "opcua/services/service_context.h"
+#include "opcua/types/numeric_range.h"
 
 #include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -97,14 +99,27 @@ class ServerSubscription {
   ModifySubscriptionResponse Modify(const ModifySubscriptionRequest& request);
   void SetPublishingEnabled(bool publishing_enabled);
 
+  // `eu_ranges`, when not empty, holds one entry per item to create: the
+  // EURange Property of the item's node, which a PercentDeadband needs (OPC UA
+  // Part 8 §7.2 PercentDeadband,
+  // https://reference.opcfoundation.org/Core/Part8/v105/docs/7.2). An item
+  // asking for a percent deadband without one is refused with
+  // Bad_DeadbandFilterInvalid.
   CreateMonitoredItemsResponse CreateMonitoredItems(
-      const CreateMonitoredItemsRequest& request);
+      const CreateMonitoredItemsRequest& request,
+      std::span<const std::optional<ua::Range>> eu_ranges = {});
   // How many monitored items this subscription currently holds.
   [[nodiscard]] std::size_t monitored_item_count() const {
     return items_.size();
   }
+  // `eu_ranges` as for CreateMonitoredItems, one per item to modify. A
+  // modification refused for its filter leaves the item as it was.
   ModifyMonitoredItemsResponse ModifyMonitoredItems(
-      const ModifyMonitoredItemsRequest& request);
+      const ModifyMonitoredItemsRequest& request,
+      std::span<const std::optional<ua::Range>> eu_ranges = {});
+  // The node a monitored item samples, if the item exists.
+  [[nodiscard]] std::optional<ReadValueId> FindMonitoredNode(
+      MonitoredItemId monitored_item_id) const;
   ua::DeleteMonitoredItemsResponse DeleteMonitoredItems(
       const ua::DeleteMonitoredItemsRequest& request);
   ua::SetMonitoringModeResponse SetMonitoringMode(
@@ -133,6 +148,10 @@ class ServerSubscription {
     MonitoredItemId monitored_item_id = 0;
     ReadValueId item_to_monitor;
     std::optional<std::string> index_range;
+    // `index_range` parsed; applied to every value before it is queued.
+    std::optional<NumericRange> numeric_range;
+    // The node's EURange, for a PercentDeadband.
+    std::optional<ua::Range> eu_range;
     MonitoringMode monitoring_mode = MonitoringMode::Reporting;
     MonitoringParameters parameters;
     StatusCode monitored_item_status = StatusCode::Bad;
@@ -140,7 +159,7 @@ class ServerSubscription {
     MonitoredItemId backing_item_id = 0;
     bool binding_requested = false;
     // Last value queued for this item; used to apply the DataChangeFilter
-    // absolute deadband.
+    // deadband.
     std::optional<DataValue> last_reported_value;
   };
 
@@ -163,8 +182,14 @@ class ServerSubscription {
   Duration KeepAliveInterval() const;
 
   // True if `data_value` should be reported given the item's DataChangeFilter
-  // absolute deadband (status changes and the first value always pass).
+  // deadband, absolute or percent (status changes and the first value always
+  // pass).
   static bool PassesDeadband(const Item& item, const DataValue& data_value);
+  // Checks a requested filter against the monitored attribute and, for a
+  // percent deadband, the node's EURange.
+  static Status ValidateFilter(const ReadValueId& item_to_monitor,
+                               const MonitoringParameters& parameters,
+                               const std::optional<ua::Range>& eu_range);
 
   Status StartBackingSubscription();
   Awaitable<std::vector<MonitoredItemCreateResult>> AddBackingItems(
@@ -188,7 +213,10 @@ class ServerSubscription {
                     MonitoredItemCreateResult result);
   void OnNotifications(std::vector<ItemNotification> notifications);
   void OnSubscriptionError(Status status);
-  void QueueDataChange(Item& item, const DataValue& data_value);
+  void QueueDataChange(Item& item, const DataValue& sampled_value);
+  // `data_value` narrowed to the item's indexRange, if it has one.
+  static DataValue ApplyIndexRange(const Item& item,
+                                   const DataValue& data_value);
   void QueueEventFields(Item& item, std::vector<Variant> event_fields);
   void QueueItemStatus(Item& item, Status status);
   void QueueNotification(Item& item, NotificationData notification);

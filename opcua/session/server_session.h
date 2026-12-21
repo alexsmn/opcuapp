@@ -14,6 +14,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <unordered_map>
 #include <utility>
@@ -74,10 +75,18 @@ class ServerSession : private ServerSessionContext {
       ServerSession& source,
       const ua::TransferSubscriptionsRequest& request);
 
+  // `eu_ranges`: see ServerSubscription::CreateMonitoredItems.
   CreateMonitoredItemsResponse CreateMonitoredItems(
-      const CreateMonitoredItemsRequest& request);
+      const CreateMonitoredItemsRequest& request,
+      std::span<const std::optional<ua::Range>> eu_ranges = {});
   ModifyMonitoredItemsResponse ModifyMonitoredItems(
-      const ModifyMonitoredItemsRequest& request);
+      const ModifyMonitoredItemsRequest& request,
+      std::span<const std::optional<ua::Range>> eu_ranges = {});
+  // The node a monitored item samples, if the subscription and item exist.
+  // Does not count as naming the subscription.
+  [[nodiscard]] std::optional<ReadValueId> FindMonitoredNode(
+      SubscriptionId subscription_id,
+      MonitoredItemId monitored_item_id) const;
   ua::DeleteMonitoredItemsResponse DeleteMonitoredItems(
       const ua::DeleteMonitoredItemsRequest& request);
   ua::SetMonitoringModeResponse SetMonitoringMode(

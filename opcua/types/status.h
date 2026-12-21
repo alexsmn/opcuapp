@@ -237,6 +237,38 @@ enum class StatusCode : unsigned {
   // Part 20 §4.4.3 GenerateFileForRead,
   // https://reference.opcfoundation.org/Core/Part20/v105/docs/4.4.3
   Bad_NotReadable = Bad | 0x3A,
+  // The syntax of a NumericRange is invalid (BadIndexRangeInvalid, wire
+  // 0x80360000); also answered for a valid range the server cannot write —
+  // OPC UA Part 4 §7.27 NumericRange,
+  // https://reference.opcfoundation.org/Core/Part4/v105/docs/7.27, and
+  // §5.11.4.4 StatusCodes (Write),
+  // https://reference.opcfoundation.org/Core/Part4/v105/docs/5.11.4.4
+  Bad_IndexRangeInvalid = Bad | 0x36,
+  // No data exists within the NumericRange (BadIndexRangeNoData, wire
+  // 0x80370000) — OPC UA Part 4 §7.27 NumericRange,
+  // https://reference.opcfoundation.org/Core/Part4/v105/docs/7.27
+  Bad_IndexRangeNoData = Bad | 0x37,
+  // The value written does not match the NumericRange
+  // (BadIndexRangeDataMismatch, wire 0x80EA0000) — OPC UA Part 4 §5.11.4.4
+  // StatusCodes (Write),
+  // https://reference.opcfoundation.org/Core/Part4/v105/docs/5.11.4.4
+  Bad_IndexRangeDataMismatch = Bad | 0xEA,
+  // A monitoring filter cannot be used with the attribute specified
+  // (BadFilterNotAllowed, wire 0x80450000) — OPC UA Part 4 §5.13.2.4
+  // StatusCodes (CreateMonitoredItems),
+  // https://reference.opcfoundation.org/Core/Part4/v105/docs/5.13.2.4
+  Bad_FilterNotAllowed = Bad | 0x45,
+  // The deadband of a DataChangeFilter is invalid: a negative absolute
+  // deadband, a percent outside 0..100, or a percent deadband on an item
+  // without an EURange (BadDeadbandFilterInvalid, wire 0x808E0000) — OPC UA
+  // Part 8 §7.2 PercentDeadband,
+  // https://reference.opcfoundation.org/Core/Part8/v105/docs/7.2
+  Bad_DeadbandFilterInvalid = Bad | 0x8E,
+  // The server cannot perform the write as requested — here, a Write through
+  // an IndexRange (BadWriteNotSupported, wire 0x80730000) — OPC UA Part 4
+  // §5.11.4.2 Write Parameters,
+  // https://reference.opcfoundation.org/Core/Part4/v105/docs/5.11.4.2
+  Bad_WriteNotSupported = Bad | 0x73,
 };
 
 // Limit bits of a StatusCode, indicating whether the value is at a low/high

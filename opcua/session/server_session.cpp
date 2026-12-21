@@ -181,7 +181,8 @@ ua::TransferSubscriptionsResponse ServerSession::TransferSubscriptionsFrom(
 }
 
 CreateMonitoredItemsResponse ServerSession::CreateMonitoredItems(
-    const CreateMonitoredItemsRequest& request) {
+    const CreateMonitoredItemsRequest& request,
+    std::span<const std::optional<ua::Range>> eu_ranges) {
   if (request.items_to_create.size() >
       operation_limits.max_monitored_items_per_call) {
     return {.status = StatusCode::Bad_TooManyMonitoredItems};
@@ -211,7 +212,8 @@ CreateMonitoredItemsResponse ServerSession::CreateMonitoredItems(
   }
   const auto refused = revised.items_to_create.size() - capacity;
   revised.items_to_create.resize(capacity);
-  auto response = subscription->CreateMonitoredItems(revised);
+  auto response = subscription->CreateMonitoredItems(
+      revised, eu_ranges.first(std::min(eu_ranges.size(), capacity)));
   for (std::size_t i = 0; i < refused; ++i) {
     response.results.push_back(
         {.status = StatusCode::Bad_TooManyMonitoredItems});
@@ -220,7 +222,8 @@ CreateMonitoredItemsResponse ServerSession::CreateMonitoredItems(
 }
 
 ModifyMonitoredItemsResponse ServerSession::ModifyMonitoredItems(
-    const ModifyMonitoredItemsRequest& request) {
+    const ModifyMonitoredItemsRequest& request,
+    std::span<const std::optional<ua::Range>> eu_ranges) {
   auto* subscription = UseSubscription(request.subscription_id);
   if (!subscription)
     return {.status = StatusCode::Bad_SubscriptionIdInvalid};
@@ -228,7 +231,16 @@ ModifyMonitoredItemsResponse ServerSession::ModifyMonitoredItems(
   for (auto& item : revised.items_to_modify)
     item.requested_parameters =
         ReviseMonitoringParameters(item.requested_parameters);
-  return subscription->ModifyMonitoredItems(revised);
+  return subscription->ModifyMonitoredItems(revised, eu_ranges);
+}
+
+std::optional<ReadValueId> ServerSession::FindMonitoredNode(
+    SubscriptionId subscription_id,
+    MonitoredItemId monitored_item_id) const {
+  const auto* subscription = FindSubscription(subscription_id);
+  if (!subscription)
+    return std::nullopt;
+  return subscription->FindMonitoredNode(monitored_item_id);
 }
 
 ua::DeleteMonitoredItemsResponse ServerSession::DeleteMonitoredItems(

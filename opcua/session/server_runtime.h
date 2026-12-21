@@ -168,6 +168,19 @@ class ServerRuntime {
       ServiceRequest request,
       const std::string& trace_parent,
       const NodeId& on_behalf_of) const;
+  // Reads the EURange Property of each node in `nodes` that is set, as the
+  // session's user: a TranslateBrowsePathsToNodeIds for "0:EURange" under
+  // HasProperty, then a Read of its Value. An entry is nullopt where the node
+  // is unset or has no readable Range. Used by a PercentDeadband, which is
+  // "the percentage of the EURange" (OPC UA Part 8 §7.2 PercentDeadband,
+  // https://reference.opcfoundation.org/Core/Part8/v105/docs/7.2; EURange is
+  // the AnalogItemType Property of §5.3.2,
+  // https://reference.opcfoundation.org/Core/Part8/v105/docs/5.3.2).
+  [[nodiscard]] Awaitable<std::vector<std::optional<ua::Range>>> ReadEuRanges(
+      const ServerSession& session,
+      std::vector<std::optional<NodeId>> nodes,
+      const std::string& trace_parent,
+      const NodeId& on_behalf_of) const;
   // Waits `delay`, or less: Detach(connection) ends the wait at once. A
   // Publish parks here between polls, and one parked when its connection
   // closed used to sleep out its whole keep-alive -- and, because the frame

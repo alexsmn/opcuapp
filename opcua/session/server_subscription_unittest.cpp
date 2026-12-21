@@ -601,6 +601,231 @@ TEST(ServerSubscriptionTest, AppliesAbsoluteDeadbandFilter) {
   EXPECT_EQ(DataChangeValues(*publish), (std::vector<double>{10.0, 16.0}));
 }
 
+// A change of exactly the deadband is not reported: "Generate a Notification
+// if (absolute value of (last cached value - current value) >
+// AbsoluteDeadband)". For an array, any element past the deadband, or a change
+// of size, reports the whole array. OPC UA Part 4 §7.22.2 DataChangeFilter,
+// https://reference.opcfoundation.org/Core/Part4/v105/docs/7.22.2
+TEST(ServerSubscriptionTest, AbsoluteDeadbandIsStrictAndCoversArrays) {
+  SubscriptionHarness harness{DefaultParameters(),
+                              ParseTime("2026-04-20 10:00:00")};
+  const auto create = harness.subscription().CreateMonitoredItems(
+      {.subscription_id = kSubscriptionId,
+       .items_to_create = {
+           {.item_to_monitor = {.node_id = NumericNode(101),
+                                .attribute_id = AttributeId::Value},
+            .requested_parameters = {
+                .client_handle = kClientHandleBase,
+                .filter = MonitoringFilter{DataChangeFilter{
+                    .deadband_type = DeadbandType::Absolute,
+                    .deadband_value = 5.0}},
+                .queue_size = 10}}}});
+  ASSERT_EQ(create.results.size(), 1u);
+  harness.Drain();
+  const UInt32 backing_handle = harness.BackingHandleFor(kClientHandleBase);
+
+  const std::vector<std::vector<Double>> values = {
+      {10, 20},      // reported: the first value
+      {15, 25},      // skipped: each moved by exactly 5
+      {15, 26},      // reported: the second element moved by 6 from 20
+      {15, 26, 0}};  // reported: the size changed
+  for (const auto& value : values) {
+    harness.backing().PushDataChange(
+        backing_handle,
+        DataValue{Variant{value}, {}, harness.start(), harness.start()});
+  }
+  harness.Drain();
+
+  const auto publish = harness.subscription().TryPublish(harness.At(100));
+  ASSERT_TRUE(publish.has_value());
+  std::vector<Variant> reported;
+  for (const auto& notification :
+       publish->notification_message.notification_data) {
+    if (const auto* data_change =
+            std::get_if<DataChangeNotification>(&notification)) {
+      for (const auto& item : data_change->monitored_items)
+        reported.push_back(item.value.value);
+    }
+  }
+  EXPECT_EQ(reported,
+            (std::vector<Variant>{Variant{values[0]}, Variant{values[2]},
+                                  Variant{values[3]}}));
+}
+
+// Creates one Value item on node 101 with `filter`, handing `eu_range` as its
+// node's EURange, and returns its result status.
+Status CreateFilteredItem(SubscriptionHarness& harness,
+                          MonitoringFilter filter,
+                          std::optional<ua::Range> eu_range,
+                          AttributeId attribute_id = AttributeId::Value) {
+  const std::vector<std::optional<ua::Range>> eu_ranges{eu_range};
+  const auto create = harness.subscription().CreateMonitoredItems(
+      {.subscription_id = kSubscriptionId,
+       .items_to_create =
+           {{.item_to_monitor = {.node_id = NumericNode(101),
+                                 .attribute_id = attribute_id},
+             .requested_parameters = {.client_handle = kClientHandleBase,
+                                      .filter = std::move(filter),
+                                      .queue_size = 10}}}},
+      eu_ranges);
+  harness.Drain();
+  return create.results.size() == 1 ? create.results[0].status
+                                    : Status{StatusCode::Bad};
+}
+
+MonitoringFilter Deadband(DeadbandType type, double value) {
+  return MonitoringFilter{
+      DataChangeFilter{.deadband_type = type, .deadband_value = value}};
+}
+
+// A PercentDeadband needs the node's EURange and a value within 0..100;
+// otherwise the item is refused with Bad_DeadbandFilterInvalid. A
+// DataChangeFilter on an attribute other than Value is Bad_FilterNotAllowed.
+// OPC UA Part 8 §7.2 PercentDeadband,
+// https://reference.opcfoundation.org/Core/Part8/v105/docs/7.2, and Part 4
+// §5.13.1.1 Overview,
+// https://reference.opcfoundation.org/Core/Part4/v105/docs/5.13.1.1
+TEST(ServerSubscriptionTest, RefusesFiltersItCannotApply) {
+  const ua::Range range{.low = 0, .high = 200};
+  const auto status_of = [](MonitoringFilter filter,
+                            std::optional<ua::Range> eu_range,
+                            AttributeId attribute_id = AttributeId::Value) {
+    SubscriptionHarness harness{DefaultParameters(),
+                                ParseTime("2026-04-20 10:00:00")};
+    return CreateFilteredItem(harness, std::move(filter), eu_range,
+                              attribute_id)
+        .code();
+  };
+  EXPECT_EQ(status_of(Deadband(DeadbandType::Percent, 10), std::nullopt),
+            StatusCode::Bad_DeadbandFilterInvalid);
+  EXPECT_EQ(status_of(Deadband(DeadbandType::Percent, 101), range),
+            StatusCode::Bad_DeadbandFilterInvalid);
+  EXPECT_EQ(status_of(Deadband(DeadbandType::Percent, -1), range),
+            StatusCode::Bad_DeadbandFilterInvalid);
+  EXPECT_EQ(status_of(Deadband(DeadbandType::Absolute, -1), std::nullopt),
+            StatusCode::Bad_DeadbandFilterInvalid);
+  EXPECT_EQ(status_of(Deadband(DeadbandType::Absolute, 1), std::nullopt,
+                      AttributeId::DisplayName),
+            StatusCode::Bad_FilterNotAllowed);
+  EXPECT_EQ(status_of(Deadband(DeadbandType::Percent, 10), range),
+            StatusCode::Good);
+}
+
+// A PercentDeadband of 10 on an EURange of 0..200 is an absolute deadband of
+// 20. OPC UA Part 8 §7.2 PercentDeadband,
+// https://reference.opcfoundation.org/Core/Part8/v105/docs/7.2
+TEST(ServerSubscriptionTest, AppliesPercentDeadbandAgainstTheEURange) {
+  SubscriptionHarness harness{DefaultParameters(),
+                              ParseTime("2026-04-20 10:00:00")};
+  ASSERT_EQ(CreateFilteredItem(harness, Deadband(DeadbandType::Percent, 10),
+                               ua::Range{.low = 0, .high = 200})
+                .code(),
+            StatusCode::Good);
+
+  const UInt32 backing_handle = harness.BackingHandleFor(kClientHandleBase);
+  for (const double value : {100.0, 115.0, 120.0, 141.0}) {
+    harness.backing().PushDataChange(
+        backing_handle,
+        DataValue{Variant{value}, {}, harness.start(), harness.start()});
+  }
+  harness.Drain();
+
+  const auto publish = harness.subscription().TryPublish(harness.At(100));
+  ASSERT_TRUE(publish.has_value());
+  EXPECT_EQ(DataChangeValues(*publish), (std::vector<double>{100.0, 141.0}));
+}
+
+// ModifyMonitoredItems with a filter it cannot apply is refused, and the item
+// keeps the filter it had. OPC UA Part 4 §5.13.3 ModifyMonitoredItems,
+// https://reference.opcfoundation.org/Core/Part4/v105/docs/5.13.3
+TEST(ServerSubscriptionTest, ARefusedModifyLeavesTheItemAsItWas) {
+  SubscriptionHarness harness{DefaultParameters(),
+                              ParseTime("2026-04-20 10:00:00")};
+  ASSERT_EQ(CreateFilteredItem(harness, Deadband(DeadbandType::Absolute, 5),
+                               std::nullopt)
+                .code(),
+            StatusCode::Good);
+  const auto created = harness.subscription().FindMonitoredNode(1);
+  ASSERT_TRUE(created.has_value());
+
+  const auto modify = harness.subscription().ModifyMonitoredItems(
+      {.subscription_id = kSubscriptionId,
+       .items_to_modify = {{.monitored_item_id = 1,
+                            .requested_parameters = {
+                                .client_handle = kClientHandleBase,
+                                .filter = Deadband(DeadbandType::Percent, 10),
+                                .queue_size = 10}}}});
+  ASSERT_EQ(modify.results.size(), 1u);
+  EXPECT_EQ(modify.results[0].status.code(),
+            StatusCode::Bad_DeadbandFilterInvalid);
+
+  // Still the absolute deadband of 5, on the original binding.
+  const UInt32 backing_handle = harness.BackingHandleFor(kClientHandleBase);
+  for (const double value : {10.0, 12.0, 16.0}) {
+    harness.backing().PushDataChange(
+        backing_handle,
+        DataValue{Variant{value}, {}, harness.start(), harness.start()});
+  }
+  harness.Drain();
+  const auto publish = harness.subscription().TryPublish(harness.At(100));
+  ASSERT_TRUE(publish.has_value());
+  EXPECT_EQ(DataChangeValues(*publish), (std::vector<double>{10.0, 16.0}));
+}
+
+// A monitored item's indexRange narrows every value it reports; a range past
+// the end of a value reports Bad_IndexRangeNoData in the notification, and a
+// malformed range refuses the item. The backing subscription samples the whole
+// value. OPC UA Part 4 §5.13.2.4 StatusCodes,
+// https://reference.opcfoundation.org/Core/Part4/v105/docs/5.13.2.4
+TEST(ServerSubscriptionTest, AppliesTheIndexRangeToEachValue) {
+  SubscriptionHarness harness{DefaultParameters(),
+                              ParseTime("2026-04-20 10:00:00")};
+  const auto create = harness.subscription().CreateMonitoredItems(
+      {.subscription_id = kSubscriptionId,
+       .items_to_create = {
+           {.item_to_monitor = {.node_id = NumericNode(101),
+                                .attribute_id = AttributeId::Value},
+            .index_range = "1:2",
+            .requested_parameters = {.client_handle = kClientHandleBase,
+                                     .queue_size = 10}},
+           {.item_to_monitor = {.node_id = NumericNode(102),
+                                .attribute_id = AttributeId::Value},
+            .index_range = "2:1",
+            .requested_parameters = {.client_handle = kClientHandleBase + 1,
+                                     .queue_size = 10}}}});
+  ASSERT_EQ(create.results.size(), 2u);
+  EXPECT_EQ(create.results[0].status.code(), StatusCode::Good);
+  EXPECT_EQ(create.results[1].status.code(), StatusCode::Bad_IndexRangeInvalid);
+  harness.Drain();
+  ASSERT_EQ(harness.backing().added_items.size(), 1u);
+  EXPECT_FALSE(harness.backing().added_items[0].request.index_range);
+
+  const UInt32 backing_handle = harness.BackingHandleFor(kClientHandleBase);
+  for (const auto& value :
+       {std::vector<Int32>{1, 2, 3, 4}, std::vector<Int32>{5}}) {
+    harness.backing().PushDataChange(
+        backing_handle,
+        DataValue{Variant{value}, {}, harness.start(), harness.start()});
+  }
+  harness.Drain();
+
+  const auto publish = harness.subscription().TryPublish(harness.At(100));
+  ASSERT_TRUE(publish.has_value());
+  std::vector<DataValue> reported;
+  for (const auto& notification :
+       publish->notification_message.notification_data) {
+    if (const auto* data_change =
+            std::get_if<DataChangeNotification>(&notification)) {
+      for (const auto& item : data_change->monitored_items)
+        reported.push_back(item.value);
+    }
+  }
+  ASSERT_EQ(reported.size(), 2u);
+  EXPECT_EQ(reported[0].value, (Variant{std::vector<Int32>{2, 3}}));
+  EXPECT_EQ(reported[1].status_code, StatusCode::Bad_IndexRangeNoData);
+  EXPECT_TRUE(reported[1].value.is_null());
+}
+
 // The backing subscription outlives individual monitored items, so every path
 // that stops using a binding must release it or the binding is held until the
 // whole subscription closes.
@@ -915,8 +1140,8 @@ TEST(ServerSubscriptionTest, QueuesProjectedEventFieldsAndTrimsByQueueSize) {
   EXPECT_EQ(events->events[0].event_fields[2].get<UInt32>(), 700u);
 }
 
-// The item's filter is handed to the backing subscription unchanged: the
-// subscription does not interpret an EventFilter, the data source does.
+// The item's filter is handed to the backing subscription unchanged, so a data
+// source may apply it too.
 TEST(ServerSubscriptionTest, PassesTheRequestedFilterToTheBackingSubscription) {
   SubscriptionHarness harness{DefaultParameters(),
                               ParseTime("2026-04-20 12:30:00")};
@@ -927,7 +1152,7 @@ TEST(ServerSubscriptionTest, PassesTheRequestedFilterToTheBackingSubscription) {
       {.subscription_id = kSubscriptionId,
        .items_to_create = {
            {.item_to_monitor = {.node_id = NumericNode(2253, 0),
-                                .attribute_id = AttributeId::EventNotifier},
+                                .attribute_id = AttributeId::Value},
             .requested_parameters = {.client_handle = kClientHandleBase,
                                      .filter = filter,
                                      .queue_size = 4}}}});

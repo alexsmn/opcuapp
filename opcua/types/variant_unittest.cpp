@@ -25,5 +25,16 @@ TEST(VariantTest, BoolNarrowFormIsNumeric) {
   EXPECT_EQ(ToString(Variant{false}), "0");
 }
 
+// Two equal Double arrays are equal. type() reports an array's element type,
+// and the scalar epsilon comparison used to catch Double arrays too and fail
+// them, since get(double) refuses an array.
+TEST(VariantTest, EqualDoubleArraysCompareEqual) {
+  EXPECT_EQ((Variant{std::vector<Double>{1.0, 2.0}}),
+            (Variant{std::vector<Double>{1.0, 2.0}}));
+  EXPECT_NE((Variant{std::vector<Double>{1.0, 2.0}}),
+            (Variant{std::vector<Double>{1.0, 3.0}}));
+  EXPECT_EQ(Variant{Double{1.0}}, Variant{Int32{1}});
+}
+
 }  // namespace
 }  // namespace opcua

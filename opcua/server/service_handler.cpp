@@ -8,6 +8,7 @@
 #include "opcua/services/history_conversion.h"
 #include "opcua/services/node_attributes_conversion.h"
 #include "opcua/types/date_time.h"
+#include "opcua/types/numeric_range.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -103,6 +104,52 @@ std::vector<DataValue> NormalizeReadResults(std::vector<DataValue> results) {
   return results;
 }
 
+// The parsed indexRange of each operation; nullopt where it is empty (not
+// used), an error where its syntax is invalid.
+using ParsedIndexRanges = std::vector<std::optional<StatusOr<NumericRange>>>;
+
+ParsedIndexRanges ParseIndexRanges(
+    const std::vector<ua::ReadValueId>& nodes_to_read) {
+  ParsedIndexRanges ranges;
+  ranges.reserve(nodes_to_read.size());
+  for (const auto& node : nodes_to_read) {
+    if (node.index_range.empty())
+      ranges.emplace_back();
+    else
+      ranges.emplace_back(ParseNumericRange(node.index_range));
+  }
+  return ranges;
+}
+
+// Narrows each good read result to its operation's indexRange. A malformed
+// range is Bad_IndexRangeInvalid; a range with nothing in it is
+// Bad_IndexRangeNoData; a bad result stays as it is. OPC UA Part 4 §5.11.2.2
+// Read Parameters (ReadValueId.indexRange) and §7.27 NumericRange,
+// https://reference.opcfoundation.org/Core/Part4/v105/docs/7.27
+void ApplyIndexRanges(std::vector<DataValue>& results,
+                      const ParsedIndexRanges& ranges) {
+  for (std::size_t i = 0; i < results.size() && i < ranges.size(); ++i) {
+    const auto& range = ranges[i];
+    if (!range)
+      continue;
+    auto& result = results[i];
+    if (!range->has_value()) {
+      result = DataValue{};
+      result.set_status(range->error());
+      continue;
+    }
+    if (IsBad(result.status_code))
+      continue;
+    auto selected = ApplyNumericRange(result.value, **range);
+    if (selected) {
+      result.value = std::move(*selected);
+    } else {
+      result.value = Variant{};
+      result.set_status(selected.error());
+    }
+  }
+}
+
 }  // namespace
 
 ServiceHandler::ServiceHandler(ServiceHandlerContext&& context)
@@ -164,7 +211,11 @@ Awaitable<ServiceResponse> ServiceHandler::HandleRead(
                                 StatusCode::Bad_TimestampsToReturnInvalid}}};
   }
   // The read callback keeps the hand-written ReadValueId (client/bridge
-  // vocabulary); IndexRange and DataEncoding are not modelled and are dropped.
+  // vocabulary), which has no IndexRange or DataEncoding: the callback reads
+  // the whole value and the IndexRange is applied to its result here.
+  // DataEncoding is not modelled.
+  const ParsedIndexRanges index_ranges =
+      ParseIndexRanges(request.nodes_to_read);
   auto inputs = std::make_shared<std::vector<ReadValueId>>();
   inputs->reserve(request.nodes_to_read.size());
   for (const auto& value : request.nodes_to_read) {
@@ -180,6 +231,7 @@ Awaitable<ServiceResponse> ServiceHandler::HandleRead(
   auto status = result.status();
   auto results = std::move(result).value_or({});
   results = NormalizeReadResults(std::move(results));
+  ApplyIndexRanges(results, index_ranges);
   ApplyTimestampsToReturn(results, timestamps_to_return);
   const auto duration = base::TimeTicks::Now() - start_ticks;
   // The trace tag ties this record to the caller's distributed trace in
@@ -209,9 +261,17 @@ Awaitable<ServiceResponse> ServiceHandler::HandleWrite(
   }
   // The write callback keeps the hand-written WriteValue (client/bridge
   // vocabulary): {node_id, attribute_id, value:Variant, flags}. Extract the
-  // Variant from the generated WriteValue's DataValue; the wire never carried
-  // flags (an opcuapp-internal detail) or index_range for this path, so both
-  // are dropped without behavior change.
+  // Variant from the generated WriteValue's DataValue; flags are an
+  // opcuapp-internal detail the wire never carries.
+  //
+  // A node written through an indexRange is refused alone: a malformed range
+  // with Bad_IndexRangeInvalid, a valid one with Bad_WriteNotSupported, which
+  // "a Server shall return ... if an indexRange is provided and writing of
+  // indexRange is not possible for the Node" — OPC UA Part 4 §5.11.4.2
+  // Parameters,
+  // https://reference.opcfoundation.org/Core/Part4/v105/docs/5.11.4.2. The
+  // write callback can only replace a whole value, and splicing a range into a
+  // value read back first would not be atomic against the device.
   //
   // Select-before-execute arrives as a Call on the item's Control object
   // (Select / Operate / Cancel), not as a modifier on Write.
@@ -221,14 +281,20 @@ Awaitable<ServiceResponse> ServiceHandler::HandleWrite(
   // does not comply with the restrictions defined by the Server" — and the
   // other nodes are still written. OPC UA Part 4 §5.11.4 Write,
   // https://reference.opcfoundation.org/Core/Part4/v105/docs/5.11.4
-  std::vector<bool> oversized(request.nodes_to_write.size(), false);
+  std::vector<std::optional<Status>> refused(request.nodes_to_write.size());
   auto inputs = std::make_shared<std::vector<WriteValue>>();
   inputs->reserve(request.nodes_to_write.size());
   for (std::size_t i = 0; i < request.nodes_to_write.size(); ++i) {
     auto& value = request.nodes_to_write[i];
+    if (!value.index_range.empty()) {
+      refused[i] = ParseNumericRange(value.index_range)
+                       ? Status{StatusCode::Bad_WriteNotSupported}
+                       : Status{StatusCode::Bad_IndexRangeInvalid};
+      continue;
+    }
     if (ExceedsMaxByteStringLength(value.value.value,
                                    operation_limits.max_byte_string_length)) {
-      oversized[i] = true;
+      refused[i] = Status{StatusCode::Bad_OutOfRange};
       continue;
     }
     inputs->push_back(
@@ -263,9 +329,9 @@ Awaitable<ServiceResponse> ServiceHandler::HandleWrite(
   // the refused nodes back into request order.
   if (status.good() || !results.empty()) {
     auto written = results.begin();
-    for (const bool refused : oversized) {
-      if (refused) {
-        response.results.push_back(Status{StatusCode::Bad_OutOfRange});
+    for (const auto& refusal : refused) {
+      if (refusal) {
+        response.results.push_back(*refusal);
       } else if (written != results.end()) {
         response.results.push_back(Status{*written++});
       }
