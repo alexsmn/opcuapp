@@ -128,6 +128,38 @@ TEST(EventFilterTest, ReconstructEventIgnoresAnEmptyEventIdByteString) {
   EXPECT_TRUE(event.foreign_event_id.empty());
 }
 
+// An aggregating proxy forwards a third-party server's event; the client of
+// the proxy must see that server's own EventId bytes, the only ones its
+// Acknowledge accepts (OPC UA Part 9 §5.7.3 Acknowledge Method).
+TEST(EventFilterTest, ProjectsAForeignEventIdUnchanged) {
+  const ByteString foreign_id{'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h',
+                              'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p'};
+  Event event;
+  event.foreign_event_id = foreign_id;
+  event.event_id = LocalEventIdForForeignByteString(foreign_id);
+  const std::vector<Variant> fields = ProjectEventFields({{"EventId"}}, event);
+  ASSERT_EQ(fields.size(), 1u);
+  const auto* bytes = fields[0].get_if<ByteString>();
+  ASSERT_NE(bytes, nullptr);
+  EXPECT_EQ(*bytes, foreign_id);
+  // And it reads back as the same foreign event on the next hop.
+  const Event back = ReconstructEventFromFields({{"EventId"}}, fields);
+  EXPECT_EQ(back.foreign_event_id, foreign_id);
+  EXPECT_EQ(back.event_id, event.event_id);
+}
+
+// Our own events carry no foreign bytes, and keep the 8-byte layout.
+TEST(EventFilterTest, ProjectsOurOwnEventIdInTheEightByteLayout) {
+  Event event;
+  event.event_id = 0x0102030405060708u;
+  const std::vector<Variant> fields = ProjectEventFields({{"EventId"}}, event);
+  ASSERT_EQ(fields.size(), 1u);
+  const auto* bytes = fields[0].get_if<ByteString>();
+  ASSERT_NE(bytes, nullptr);
+  EXPECT_EQ(*bytes, EncodeEventIdByteString(event.event_id));
+  EXPECT_EQ(bytes->size(), 8u);
+}
+
 TEST(EventFilterTest, LocalIdsOfDifferentForeignEventIdsDiffer) {
   EXPECT_NE(LocalEventIdForForeignByteString(ByteString{'a'}),
             LocalEventIdForForeignByteString(ByteString{'b'}));

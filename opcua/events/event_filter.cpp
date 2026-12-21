@@ -225,8 +225,18 @@ std::vector<Variant> ProjectEventFields(
       // EventId is a ByteString on the wire per OPC UA Part 5 §6.4.2
       // BaseEventType,
       // https://reference.opcfoundation.org/Core/Part5/v105/docs/6.4.2;
-      // internally it stays a UInt64 (see EncodeEventIdByteString).
-      result.emplace_back(EncodeEventIdByteString(source_event->event_id));
+      // internally it stays a UInt64 (see EncodeEventIdByteString). An event
+      // a third-party server raised (an aggregating proxy forwards them)
+      // carries that server's own bytes in `foreign_event_id`; they pass
+      // through unchanged, because its Acknowledge accepts only them (OPC UA
+      // Part 9 §5.7.3 Acknowledge Method,
+      // https://reference.opcfoundation.org/Core/Part9/v105/docs/5.7.3). Our
+      // own events never set it, so their EventIds are unchanged.
+      if (!source_event->foreign_event_id.empty()) {
+        result.emplace_back(source_event->foreign_event_id);
+      } else {
+        result.emplace_back(EncodeEventIdByteString(source_event->event_id));
+      }
     } else if (field_name == "EventType") {
       result.emplace_back(source_event->event_type_id);
     } else if (field_name == "SourceNode") {
